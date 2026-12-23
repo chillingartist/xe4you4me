@@ -1,0 +1,24 @@
+# Proprietary Fujifilm firmware & unpacked images (NEVER commit)
+firmware/
+unpacked/
+unpacked_xm5/
+output/
+*.DAT
+*.dat
+*.zip
+*.cube
+ffinit.bin
+ffboot.bin
+
+# Python / virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

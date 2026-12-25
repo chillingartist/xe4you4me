@@ -8,6 +8,7 @@ English | [简体中文](README_ZH.md)
 > - This repository contains **NO proprietary Fujifilm firmware binaries** (no `FWUP0026.DAT`, `FWUP0034.DAT`, `ffinit.bin`, `ffboot.bin`, or unpacked images). You must download the official firmware files from Fujifilm and build locally.
 > - Uses the **Zero-Flash SD Fast-Boot (`HYB2`)** architecture: internal NOR flash remains **100% stock X-E4 v2.01** with **zero NOR writes**. Powering on normally or removing the SD card immediately boots stock firmware.
 > - Experimental firmware modification carries inherent risks. Use at your own risk.
+> - **Important before powering off**: Switch the image aspect ratio back to a stock default ratio (e.g. `3:2` / `16:9` / `1:1`) **before** powering off to return to stock firmware. Leaving the camera on an added ratio (`4:3` / `5:4` / `65:24 (XPan)`) may cause stock firmware to freeze on the next normal boot. If that happens, hold the SD-boot combo to boot back into the SD system, switch back to a stock aspect ratio, and power off normally.
 
 *(Note: GitHub does not allow `&` in repository URLs, so the repository slug is `xe4you4me` while the project title is **xe4you&4me**.)*
 
@@ -79,7 +80,7 @@ Expected `r14` output hashes:
    - Short ASCII filenames are recommended (menu labels are derived from filenames).
    - Each file is registered automatically as an independent Film Simulation slot (`L1`–`L10`).
 4. **Boot**: With the SD card inserted, hold **Front Command Dial (press) + Top `Fn` button** while powering on the camera.
-5. **Return to stock**: Power on normally (without holding the combo) or remove the SD card.
+5. **Return to stock**: **First switch the aspect ratio back to a stock default (e.g. `3:2` / `16:9` / `1:1`)**, then power off and turn the camera back on normally (without holding the combo) or remove the SD card. Do not leave an added aspect ratio (`4:3` / `5:4` / `65:24`) selected when returning to stock firmware, or the camera may freeze on boot (re-enter SD boot with the combo to switch it back if this happens).
 
 ---
 

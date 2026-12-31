@@ -72,7 +72,7 @@ def _make_cube(n: int, fn, domain_min=None, domain_max=None, irange=None, title=
                 r, g, b = fn(ri / (n - 1), gi / (n - 1), bi / (n - 1))
                 lines.append(f"{r:.6g} {g:.6g} {b:.6g}")
     sep = "\r\n" if crlf else "\n"
-    data = (sep.join(lines) + sep).encode("ascii")
+    data = (sep.join(lines) + sep).encode("utf-8")
     return (b"\xef\xbb\xbf" + data) if bom else data
 
 
@@ -920,7 +920,8 @@ def verify_all_unicorn(
         tol = 1 if i in (2, 3, 4) else 2
         assert max_e <= tol, (nm, max_e, tol)
         # Check native string lookup (r1 = line_idx = 0)
-        want_name = "Film v1.2" if i == 3 else nm.rsplit(".", 1)[0]
+        # r15: TITLE is always preferred when present (no exFAT tilde dependency)
+        want_name = {0: "Tiny2", 3: "Film v1.2"}.get(i, nm.rsplit(".", 1)[0])
         n_rid = r7.STR_NAME_BASE_RID + 2 + i
         uc.reg_write(UC_ARM_REG_R0, n_rid); uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
         uc.emu_start(r7.GET_LINE_COUNT_VA, RET, count=1000)
@@ -935,6 +936,23 @@ def verify_all_unicorn(
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
     uc.emu_start(sd.HWLUT_GET_COUNT_VA, RET, count=1000)
     assert uc.reg_read(UC_ARM_REG_R0) == 9
+
+    # 18c2: UTF-8 Chinese TITLE decodes to UTF-16LE, TITLE preferred even without a tilde short name
+    files_zh = [
+        ("06_zh.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b), title="06 理光GR正片")),
+    ]
+    uc.mem_write(SD_LOAD_STATE_VA, bytes(4))
+    assert _run_loader(files_zh, mounted=4) == (2, 1)
+    n_rid = r7.STR_NAME_BASE_RID + 2
+    d_rid = r7.STR_DESC_BASE_RID + 2
+    uc.reg_write(UC_ARM_REG_R0, n_rid); uc.reg_write(UC_ARM_REG_R1, 0)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
+    assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == "06 理光GR正片"
+    uc.reg_write(UC_ARM_REG_R0, d_rid); uc.reg_write(UC_ARM_REG_R1, 0)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
+    assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == "SD /LUTS/06_zh.cube"
 
     # 18d: 12 valid .cube files cap cleanly at 10 (IDs 4..13)
     files_12 = [(f"{i:02d}_lut.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b))) for i in range(12)]

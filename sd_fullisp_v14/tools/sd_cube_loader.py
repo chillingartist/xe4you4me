@@ -69,6 +69,7 @@ def _emit_asm(
     sd_lit_va: int,
     sd_lit_offs: dict[str, int],
     sd_kw_tbl_va: int,
+    utf8_helper_va: int,
 ) -> str:
     def _ladd(reg: str, name: str) -> str:
         off = sd_lit_offs[name]
@@ -372,7 +373,7 @@ def _emit_asm(
         mov     r8, #0
     pc_tc:
         ldrb    r3, [r0], #1
-        cmp     r8, #28
+        cmp     r8, #60
         cmplo   r3, #0
         beq     pc_te
         cmp     r3, r6
@@ -532,15 +533,12 @@ def _emit_asm(
         bne     pc_out_loop
 
         ldr     r5, [sp, #12]             @ bare basename from SCRATCH_CANDS
-        mov     r0, r5
-        bl      has_tilde
+        sub     r1, r4, #0x40             @ SCRATCH_TITLE
+        ldrb    r0, [r1]
         cmp     r0, #0
-        subne   r1, r4, #0x40             @ SCRATCH_TITLE
-        ldrbne  r0, [r1]
-        cmp     r0, #0
-        moveq   r1, r5
-        moveq   r2, #1                    @ strip extension for filename
-        movne   r2, #0                    @ keep dots in TITLE
+        moveq   r1, r5                    @ no TITLE -> filename stem
+        moveq   r2, #1                    @ strip extension
+        movne   r2, #0                    @ TITLE keeps dots
         {_li('r7', str_base_va)}
         add     r3, r6, #2
         add     r0, r7, r3, lsl #6
@@ -983,15 +981,6 @@ def _emit_asm(
         pop     {{r4, r5}}
         bx      lr
 
-    has_tilde:
-    ht_l:
-        ldrb    r1, [r0], #1
-        cmp     r1, #0
-        cmpne   r1, #'~'
-        bne     ht_l
-        mov     r0, r1
-        bx      lr
-
     insert_candidate:
         push    {{r4-r9, lr}}
         mov     r4, r0
@@ -1074,7 +1063,7 @@ def _emit_asm(
         mov     r0, r4
         mov     r1, r5
         mov     r2, r6
-        bl      copy_u8_to_u16
+        {_call(utf8_helper_va)}           @ UTF-8 (ASCII fast path) -> UTF-16LE
         pop     {{r4-r6, pc}}
 
     write_u16_desc:
@@ -1090,16 +1079,83 @@ def _emit_asm(
     """
 
 
+def assemble_utf8_helper(va: int) -> bytes:
+    """Position-independent UTF-8 -> UTF-16LE decoder with 28-unit cap and NUL tail.
+
+    r0=dst_u16, r1=src_utf8, r2=max_units -> r0=units written.
+    Supports ASCII, 2-byte and 3-byte BMP sequences (Chinese titles); bytes >= 0xF0
+    or malformed leads become '?' (deploy tool rejects non-BMP titles anyway).
+    Clobbers r0-r3, ip; preserves r4-r6/r7/r8/r9/r10/r11.
+    """
+    code = r7.asm("""
+    utf8_to_utf16:
+        push    {r4, lr}
+        mov     r3, #0
+    u_loop:
+        cmp     r3, r2
+        bhs     u_done
+        ldrb    r4, [r1], #1
+        cmp     r4, #0
+        beq     u_done
+        cmp     r4, #0x80
+        blo     u_emit
+        and     lr, r4, #0xE0
+        cmp     lr, #0xC0
+        bne     u_try3
+        and     r4, r4, #0x1F
+        mov     r4, r4, lsl #6
+        ldrb    lr, [r1], #1
+        and     lr, lr, #0x3F
+        orr     r4, r4, lr
+        b       u_emit
+    u_try3:
+        and     lr, r4, #0xF0
+        cmp     lr, #0xE0
+        bne     u_repl
+        and     r4, r4, #0x0F
+        mov     r4, r4, lsl #12
+        ldrb    lr, [r1], #1
+        and     lr, lr, #0x3F
+        orr     r4, r4, lr, lsl #6
+        ldrb    lr, [r1], #1
+        and     lr, lr, #0x3F
+        orr     r4, r4, lr
+        b       u_emit
+    u_repl:
+        mov     r4, #0x3F
+    u_emit:
+        strh    r4, [r0], #2
+        add     r3, r3, #1
+        b       u_loop
+    u_done:
+        mov     r4, #0
+        strh    r4, [r0]
+        mov     r0, r3
+        pop     {r4, pc}
+    """, va)
+    assert len(code) <= 160, len(code)
+    return code
+
+
 def assemble_sd_cube_loader(
     menu_meta_va: int,
     sd_lit_va: int,
     sd_lit_offs: dict[str, int],
     sd_kw_tbl_va: int,
+    utf8_helper_va: int,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble code strictly inside [SD_LOADER_CAVE_VA, SD_LOADER_CAVE_END)."""
     base = r7.SD_LOADER_CAVE_VA
     str_base_va = r7.SLOT_A_BASE + r7.SLOT_A_STR_OFF
-    code = r7.asm(_emit_asm(menu_meta_va, str_base_va, sd_lit_va, sd_lit_offs, sd_kw_tbl_va), base)
+    code = r7.asm(
+        _emit_asm(menu_meta_va, str_base_va, sd_lit_va, sd_lit_offs, sd_kw_tbl_va, utf8_helper_va),
+        base,
+    )
     limit = r7.SD_LOADER_CAVE_END - r7.SD_LOADER_CAVE_VA
     assert len(code) <= limit, f"sd_cube_loader too large: {len(code)} B > {limit} B"
-    return code, {"sd_maybe_load": base, "sd_lit_pool": sd_lit_va, "sd_loader_bytes": len(code)}
+    return code, {
+        "sd_maybe_load": base,
+        "sd_lit_pool": sd_lit_va,
+        "sd_loader_bytes": len(code),
+        "utf8_helper_va": utf8_helper_va,
+    }

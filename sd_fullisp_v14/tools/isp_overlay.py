@@ -98,23 +98,6 @@ def apply_r7_overlay(
         "trans_67d_va": meta["trans_67d_va"],
     }
 
-    # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
-    sd_code, sd_info = scl.assemble_sd_cube_loader(
-        meta["menu_meta_va"], meta["sd_lit_va"], meta["sd_lit_offs"], meta["sd_kw_tbl_va"]
-    )
-    assert not any(
-        i.mnemonic.startswith("v")
-        for k in range(0, len(sd_code), 4)
-        for i in cs.disasm(sd_code[k : k + 4], r7.SD_LOADER_CAVE_VA + k)
-    ), "NEON/VFP forbidden in sd_cube_loader"
-    img7 = bytearray(patched[7])
-    sd_off = r7.SD_LOADER_CAVE_VA - B7
-    assert origs[7][sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave not zero"
-    assert img7[sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave already modified"
-    img7[sd_off : sd_off + len(sd_code)] = sd_code
-    patched[7] = bytes(img7)
-    syms["sd_maybe_load"] = sd_info["sd_maybe_load"]
-
     # 1. Append immutable X-M5 donor ISP data to SLOT_A (must stay <= 0x00ec_0000)
     donor_base = SLOT_A_BASE + len(buf)
     edits, rgb, banks, tables = old.extract_xm5_donor()
@@ -164,9 +147,32 @@ def apply_r7_overlay(
     nn_raw = data("NN_pair8", nn_pair)
     ra_data = data("RA_six_axes", ra_descriptors)
 
+    # 1b. Append the small UTF-8 -> UTF-16LE title decoder into SLOT_A (executable DRAM gap).
+    buf.extend(bytes((-len(buf)) % 8))
+    utf8_va = SLOT_A_BASE + len(buf)
+    helper_code = scl.assemble_utf8_helper(utf8_va)
+    buf.extend(helper_code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
+
+    # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
+    sd_code, sd_info = scl.assemble_sd_cube_loader(
+        meta["menu_meta_va"], meta["sd_lit_va"], meta["sd_lit_offs"], meta["sd_kw_tbl_va"], utf8_va
+    )
+    assert not any(
+        i.mnemonic.startswith("v")
+        for k in range(0, len(sd_code), 4)
+        for i in cs.disasm(sd_code[k : k + 4], r7.SD_LOADER_CAVE_VA + k)
+    ), "NEON/VFP forbidden in sd_cube_loader"
+    img7 = bytearray(patched[7])
+    sd_off = r7.SD_LOADER_CAVE_VA - B7
+    assert origs[7][sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave not zero"
+    assert img7[sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave already modified"
+    img7[sd_off : sd_off + len(sd_code)] = sd_code
+    patched[7] = bytes(img7)
+    syms["sd_maybe_load"] = sd_info["sd_maybe_load"]
+    syms["utf8_to_utf16"] = utf8_va
 
     # 2. Verified executable .text caves (4,204 B total):
     #    - IMG6 [0x01d8_5600, 0x01d8_6000) 2,560 B zero (NEVER touch < 0x01d8_5600; M1B XPan hooks live there!)

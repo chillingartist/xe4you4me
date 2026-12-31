@@ -21,13 +21,16 @@
 | **Zero-Flash SD 启动 (`HYB2`)** | 按住 **前拨轮按下 + 顶部 `Fn`** 开机从 SD 卡加载到 RAM 运行，内部 NOR 零改动，正常开机即原厂系统。 |
 | **X-M5 `NN` & `RA` 完整三层 ISP** | 移植自 X-M5 v1.30 原厂参数：完整三层 ISP（LUT 投影 17³→16³、色彩矩阵 / C & AB 表、B2 色调曲线），保留全部原厂胶片模拟（含 `SEPIA` 与 `ACROS`/`Monochrome`）。 |
 | **原生图标、彩色横幅与中英文描述** | 专用胶片罐 GVFF 图标、350×68 彩色胶片框横幅（Direct Menu），支持根据机身语言自动切换 **中文** 与 **X-M5 官方英文** 描述。 |
-| **动态 SD `/LUTS/*.cube` 加载器** | 开机自动扫描 SD 卡 `/LUTS/` 目录，最多动态加载 **10 个 `.cube` 3D LUT**（支持尺寸 `16`/`17`/`32`/`33`/`64`/`65`），实时取景/静态/视频/回放可用，且 **`.RAF` RAW 保持纯净未修改**。 |
+| **动态 SD `/LUTS/*.cube` 加载器** | 开机自动扫描 SD 卡 `/LUTS/` 目录，最多动态加载 **10 个 `.cube` 3D LUT**（任意 `LUT_3D_SIZE` 2–65，部署工具会自动拟合到 16³ 硬件表），实时取景/静态/视频/回放可用，且 **`.RAF` RAW 保持纯净未修改**。 |
+| **中文 LUT 名称 + TITLE 优先** | 加载器内置 UTF-8→UTF-16LE 解码，`TITLE` 可直接写中文（≤28 字符）；只要 `TITLE` 非空就优先显示，不再依赖 exFAT `~` 短名；无 `TITLE` 时回退文件名。 |
+| **LUT 16³ 最优拟合 / 部署工具** | `tools/xe4_lut16.py` 用带锚点约束的最小二乘把 33³/65³ 源 LUT 拟合到 X-E4 的 16³ 12-bit 硬件表（比朴素三线性重采样显著降误差）；`deploy_sd.py` 统一校验、清理并部署固件 + LUTS。 |
 | **XPan 画幅** | 新增 `L 4:3`、`L 5:4`、`L 65:24`（XPan）画幅，实时取景裁切、分辨率文字、9 个原生 GVFF 矢量图标、AF-C 追踪框边界修复。 |
 | **静态 + 视频 + 回放 `RAW处理`** | 静态拍摄、视频模式（`0x0430`）与回放 **`RAW处理`（`0x067d`）** 全面打通；`RAW处理` 界面右侧对齐显示，支持图标与 `L1`–`L10` 互转，且静态/视频/RAW 槽位相互隔离。 |
 
 ### 验证状态
 - **`r13` 核心功能**（SD 快速启动、XPan、`NN`/`RA` 三层 ISP、彩色横幅、动态 `/LUTS/*.cube`、视频与 `RAW处理` 互转、纯净 `.RAF`）：已在 **X-E4 实机**验证通过。
 - **`r14` 中英文多语言描述切换**（基于 `LANG_ID_VA = 0x01A6_D634`）：已通过 **离线 Unicorn 全量回归验证**，**待实机切换英语菜单复测**。
+- **本地 `r15` 工作区改动**（UTF-8 中文 `TITLE`、`TITLE` 始终优先、16³ 最优拟合 LUT、`deploy_sd.py`）：**仅离线 Unicorn 验证通过**，待实机复测；清单见 [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md)。
 
 ---
 
@@ -63,9 +66,25 @@ python -B build.py --check
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffinit.bin`
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
-`r14` 参考校验值：
-- `ffinit.bin`：`43,584 B`，SHA-256 `43755c44f404e9d59e5da9b3b1ff31f9c3f613466b614a09b0af57bd6f7669b8`
-- `ffboot.bin`：`494,048 B`，SHA-256 `b248f43acb3c2986408729cf5da21c785a0412d6e092406bb3f33f4ff8188c4a`
+当前构建参考校验值：
+- `ffinit.bin`：`43,584 B`，SHA-256 `51a03c2f49707a626161d431d5ecba87ef731ba346aa4d40dc58f1b0a72264ae`
+- `ffboot.bin`：`494,148 B`，SHA-256 `240c798c24aeb58f71b5114a7a898b4629bf064b5cf87245df6d593fcedf98cd`
+
+### 4. 准备 /LUTS 并部署到 SD 卡
+```bash
+# 从 luts_sources.json 重新拟合 10 个 16^3 LUT（需要同级 lut-studio / grmod-origin-luts 仓库）
+python -B deploy_sd.py --rebuild
+
+# 校验固件 + LUTS（命名、长度、16^3、TITLE 编码与长度、≤10 槽）
+python -B deploy_sd.py --check
+
+# 直接写入已挂载的 SD 卡（整目录重建 LUTS、清理 macOS 隐藏文件、可自动弹出）
+python -B deploy_sd.py --sd /Volumes/XE4 --eject
+```
+- `deploy_sd.py` 会删除并重建 `LUTS/`（避免 exFAT 目录墓碑与跨扇区偏移），复制 `ffinit.bin`/`ffboot.bin`，剥离扩展属性并逐文件校验 SHA-256。
+- `./clean_xe4_sd.sh [/Volumes/XE4] [--eject]` 是原位清理版：保留卡里已有的 LUT，只剥离 macOS 隐藏文件并把 `LUTS/` 连续重建（不依赖 `output/`）。
+- `LUTS/` 文件名规则：`(01..10)_<标识>.cube`，总长 16–30 字符（exFAT 刚好 4 个目录项 = 128 B 对齐）；`TITLE` 支持 UTF-8 中文，≤28 字符且 ≤60 字节。
+- 拟合报告写入 `output/.../luts_report.json`（含每款 LUT 的朴素采样 vs 最优拟合 ΔE00 / RGB 误差对比）。
 
 ---
 
@@ -75,10 +94,11 @@ python -B build.py --check
 2. 将以下两个文件复制到 FAT32/exFAT SD 卡**根目录**：
    - `ffinit.bin`
    - `ffboot.bin`
-3. （可选）在 SD 卡根目录新建 `LUTS/` 文件夹，放入最多 **10 个**标准 `.cube` 文件：
-   - 支持 `LUT_3D_SIZE` 为 `16` / `17` / `32` / `33` / `64` / `65`；
-   - 建议使用纯英文/数字短文件名（菜单标签会自动读取文件名）；
-   - 每个文件将自动注册为一个独立胶片模拟槽位（`L1`–`L10`）。
+3. `/LUTS` 目录（最多 10 个 `.cube`）：
+   - 推荐直接用 `python -B deploy_sd.py --sd /Volumes/XE4 --eject` 一次完成固件 + LUTS 部署；
+   - 菜单名称优先显示 `TITLE`（支持中文，≤28 字符），为空时显示文件名去扩展名；
+   - 运行时支持 2–65 任意尺寸，但会流式重采样到 16³，65³ 解析很慢；建议用 `deploy_sd.py --rebuild` 预拟合为 16³ 再写入；
+   - 每个文件自动注册为独立胶片模拟槽位（`L1`–`L10`）。
 4. **启动方式**：插入 SD 卡后，按住 **前指令拨轮（按下）+ 顶部 `Fn` 键** 的同时打开电源开关，即可进入 HYB2 SD 卡系统。
 5. **恢复原厂**：**请先将图像画幅切回原厂默认画幅（如 `3:2` / `16:9` / `1:1`）**，再关机并正常拨动电源开关（不按组合键），或拔出 SD 卡，即可回到 100% 原厂系统。切勿停留在新增画幅（`4:3` / `5:4` / `65:24`）时直接回到原厂系统，否则可能导致开机卡死（若发生，请按住组合键重新进入 SD 卡系统切回默认画幅）。
 
@@ -87,7 +107,7 @@ python -B build.py --check
 ## 离线验证说明
 
 `build.py` 会自动执行完整验证流程：
-- **19/19 Unicorn ARM32 测试**（`sd_fullisp_v14/tools/test_sd14.py`）：菜单重定位、GVFF 图标、350×68 横幅、`RAW处理` 右对齐、Still/Movie/RAW 独立状态机、`IN_RAW_DEV_VA` 开关、中英文语言切换描述、`SD /LUTS/*.cube` 加载器（含全路径 `._*`/`.ub~` 隐藏文件过滤）、Slot 3 exFAT 跨扇区双扇区缓冲与 `01_..10_` 排序还原，以及 F-Log/color_en 旁路隔离；
+- **19/19 Unicorn ARM32 测试**（`sd_fullisp_v14/tools/test_sd14.py`）：菜单重定位、GVFF 图标、350×68 横幅、`RAW处理` 右对齐、Still/Movie/RAW 独立状态机、`IN_RAW_DEV_VA` 开关、中英文语言切换描述、`SD /LUTS/*.cube` 加载器（含全路径 `._*`/`.ub~` 隐藏文件过滤、UTF-8 中文 `TITLE` 解码、`TITLE` 始终优先）、Slot 3 exFAT 跨扇区双扇区缓冲与 `01_..10_` 排序还原，以及 F-Log/color_en 旁路隔离；
 - **X-M5 ARM64 原生回放对照**（`verify_fullisp.py` + `xm5_native.py`）：逐条比对 X-M5 v1.30 色彩矩阵、C/AB 表与 B2 色调曲线；
 - **HYB2 Payload CRC 与 SD 启动桩检查**：确保 `ffinit.bin` / `ffboot.bin` 校验与布局无误，且未触及 `IMG1` 与原厂参数库；
 - *（如果本地不存在早期里程碑 `output/XE4_NN_RA_v201/FWUP0026.DAT`，脚本会自动跳过可选的 legacy M1 对照检查。）*
@@ -99,6 +119,10 @@ python -B build.py --check
 ```text
 xe4you4me/
 ├── build.py                     # 一键构建与输入校验入口
+├── deploy_sd.py                 # 校验 / 重建 LUT / 部署到 SD 卡
+├── clean_xe4_sd.sh              # SD 卡原位清理 / 重建 LUTS（保留卡内已有 LUT）
+├── luts_sources.json            # 10 槽 LUT 来源与中文 TITLE 清单
+├── docs/HARDWARE_VERIFICATION.md # 实机复测清单（P0）
 ├── requirements.txt             # Python 依赖
 ├── LICENSE                      # The Unlicense（公共领域开源，无需署名）
 ├── README.md                    # 英文说明文档

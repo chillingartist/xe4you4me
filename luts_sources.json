@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "description": "X-E4 HYB2 /LUTS 10-slot source manifest. Third-party high-res LUT sources stay in their own repos; tools/xe4_lut16.py fits each to the camera's 16^3 12-bit hardware table and writes the deployable .cube set into output/.../LUTS.",
+  "entries": [
+    {
+      "slot": 1,
+      "file": "01_RicohGRPos.cube",
+      "title": "理光GR正片",
+      "source_type": "lutstudio65",
+      "source": "../lut-studio/public/luts65/ricoh-positive.bin.gz",
+      "source_id": "lut-studio / ricoh-positive",
+      "source_license": "LicenseRef-MITNC-1.0"
+    },
+    {
+      "slot": 2,
+      "file": "02_RicohGRNeg.cube",
+      "title": "理光GR负片",
+      "source_type": "lutstudio65",
+      "source": "../lut-studio/public/luts65/ricoh-negative.bin.gz",
+      "source_id": "lut-studio / ricoh-negative",
+      "source_license": "LicenseRef-MITNC-1.0"
+    },
+    {
+      "slot": 3,
+      "file": "03_LeicaQ3Mod.cube",
+      "title": "徕卡Q3现代",
+      "source_type": "lutstudio65",
+      "source": "../lut-studio/public/luts65/leica-modern.bin.gz",
+      "source_id": "lut-studio / leica-modern",
+      "source_license": "LicenseRef-MITNC-1.0"
+    },
+    {
+      "slot": 4,
+      "file": "04_HasselPort.cube",
+      "title": "哈苏人像",
+      "source_type": "lutstudio65",
+      "source": "../lut-studio/public/luts65/hasselblad-portrait.bin.gz",
+      "source_id": "lut-studio / hasselblad-portrait",
+      "source_license": "LicenseRef-MITNC-1.0"
+    },
+    {
+      "slot": 5,
+      "file": "05_CinemaTeal.cube",
+      "title": "电影青调",
+      "source_type": "lutstudio65",
+      "source": "../lut-studio/public/luts65/cinema-teal.bin.gz",
+      "source_id": "lut-studio / cinema-teal",
+      "source_license": "LicenseRef-MITNC-1.0"
+    },
+    {
+      "slot": 6,
+      "file": "06_Kodachrm64.cube",
+      "title": "柯达克罗姆64",
+      "source_type": "cube",
+      "source": "../grmod-origin-luts/lut/kodachrome-64-v1.cube",
+      "source_id": "grmod-origin-luts / kodachrome-64-v1",
+      "source_license": "CC-BY-SA-4.0"
+    },
+    {
+      "slot": 7,
+      "file": "07_KodkPortra.cube",
+      "title": "柯达Portra400",
+      "source_type": "cube",
+      "source": "../grmod-origin-luts/lut/portra-400-endura-v1.cube",
+      "source_id": "grmod-origin-luts / portra-400-endura-v1",
+      "source_license": "CC-BY-SA-4.0"
+    },
+    {
+      "slot": 8,
+      "file": "08_FujiPro400.cube",
+      "title": "富士Pro400H",
+      "source_type": "cube",
+      "source": "../grmod-origin-luts/lut/pro-400h-crystal-v1.cube",
+      "source_id": "grmod-origin-luts / pro-400h-crystal-v1",
+      "source_license": "CC-BY-SA-4.0"
+    },
+    {
+      "slot": 9,
+      "file": "09_KodkGold20.cube",
+      "title": "柯达金200",
+      "source_type": "cube",
+      "source": "../grmod-origin-luts/lut/gold-200-premier-v1.cube",
+      "source_id": "grmod-origin-luts / gold-200-premier-v1",
+      "source_license": "CC-BY-SA-4.0"
+    },
+    {
+      "slot": 10,
+      "file": "10_Vision500T.cube",
+      "title": "Vision3 500T",
+      "source_type": "cube",
+      "source": "../grmod-origin-luts/lut/vision3-500t-supra-v1.cube",
+      "source_id": "grmod-origin-luts / vision3-500t-supra-v1",
+      "source_license": "CC-BY-SA-4.0"
+    }
+  ]
+}

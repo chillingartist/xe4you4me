@@ -79,6 +79,16 @@ BANNER_GVFF_BASE     = 0xFF00_0EFE
 GVFF_MAX_EXT_ID      = 0x0EC5 + 9 + (MAX_TOTAL_CUSTOM * 4) + 6 - 1  # 0x0f03
 assert GVFF_MAX_EXT_ID == 0x0F03
 
+# Playback film-simulation display: stock 36x36 film badge GVFF ids 0xff0003a9..0xff0003ba are
+# redirected (inside the patched GVFF lookup functions) to our synthesized 36x36 OSD badges
+# (FILM_SIM_GVFF_BASE + 3*MAX_TOTAL_CUSTOM + k = 0xff000ef2..0xff000efd) whenever the playback
+# photo's decoded film index is one of our custom indices 16..27 (see isp_overlay.py hooks).
+PB_CUSTOM_INDEX_BASE = 16          # NN=16, RA=17, L1..L10=18..27
+PB_BADGE_STOCK_FIRST = 0x3A9       # 0xff0003a9 (STD) .. 0xff0003ba (Classic Neg.)
+PB_BADGE_STOCK_COUNT = 18
+PB_OSD_GVFF_BASE     = FILM_SIM_GVFF_BASE + 3 * MAX_TOTAL_CUSTOM  # 0xff000ef2
+assert PB_OSD_GVFF_BASE == 0xFF00_0EF2
+
 # Direct Menu 350x68 film-box banner widget templates (stock EB normal, u32[1]==0xff000132) & exit VAs
 BANNER_CLUSTER_TEMPLATES = (
     ("cl0", 0x03ED_97B8, 0x03BD_F018),  # LCD Direct Menu (504x98)
@@ -134,13 +144,17 @@ RAW_DEV_STATE_VA     = 0x01B1_394C
 # IMG7 code cave layout (verified 100% 0-filled in stock IMG7: 0x03dd81f0..0x03dd9004)
 #   [0x03dd81f0, 0x03dd8f8c): sd_cube_loader (3,484 B budget)
 #   [0x03dd8f8c, 0x03dd8fc0): relocated M1B XPan aspect-ratio hook (52 B; from 0x03aab250)
-#   [0x03dd8fc0, 0x03dd9000): str_rec_lookup (64 B; called by IMG6_b string wrappers)
+#   [0x03dd8fc0, 0x03dd9000): playback FilmMode decode hook (52 B of 64 B; str_rec_lookup moved to SLOT_A)
 SD_LOADER_CAVE_VA    = 0x03DD_81F0
 SD_LOADER_CAVE_END   = 0x03DD_8F8C  # 3,484 B available
 XPAN_ASPECT_SITE_VA  = 0x03AA_B250  # stock `bne 0x03aab29c`, M1B `bne 0x03dd8200`
 XPAN_HOOK_CAVE_VA    = 0x03DD_8F8C  # 52 B (0x03dd8f8c..0x03dd8fc0)
 LANG_FUNC_VA         = sd.LANG_FUNC_VA
-LANG_HOOK_CAVE_VA    = 0x03DD_8FC0  # 64 B (0x03dd8fc0..0x03dd9000)
+LANG_HOOK_CAVE_VA    = 0x03DD_8FC0  # repurposed: str_rec_lookup now lives in SLOT_A; 64 B free for playback hook
+PB_FILM_CAVE_VA      = 0x03DD_8FC0  # 52 B playback FilmMode decoder hook (0x03dd8fc0..0x03dd9000, 64 B available)
+PB_FILM_SITE_VA      = 0x0417_CCDC  # IMG7 playback FilmMode decoder default branch `mvn r3, #0`
+PB_PRED_CAVE_VA      = 0x03DD_8FF4  # last 12 B of the IMG7 cave: veneer -> SLOT_A predicate hook
+PB_PRED_SITE_VA      = 0x03A9_03E8  # IMG7 playback film predicate `push {r4, r5, fp, lr}` (reads [base+0x437])
 
 # ASCII literals & keyword table stored in SLOT_A (zero IMG7 space cost)
 SD_LITERALS = {
@@ -806,6 +820,87 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     slot_a.extend(struct.pack("<3I", STR_RAW_NAME_BASE_RID, MAX_TOTAL_CUSTOM - 1, raw_name_str_recs_va))
     slot_a.extend(struct.pack("<3I", 0, 0, 0))
 
+    # Language-aware str_rec_lookup (was in the IMG7 .text cave at 0x03dd8fc0; moved into SLOT_A so the
+    # reclaimed cave space can host the playback FilmMode decode hook, see isp_overlay.py).
+    slot_a.extend(bytes((-len(slot_a)) % 4))
+    str_rec_lookup_va = SLOT_A_BASE + len(slot_a)
+    str_rec_lookup = asm(f"""
+        movw    r1, #{LANG_ID_VA & 0xFFFF}
+        movt    r1, #{LANG_ID_VA >> 16}
+        ldrb    r1, [r1]
+        cmp     r1, #{LANG_ID_ZH_CN}
+        movw    r3, #{str_range_tbl_va & 0xFFFF}
+        movt    r3, #{str_range_tbl_va >> 16}
+        addne   r3, r3, #48
+      str_loop:
+        ldmia   r3!, {{r1, r2, ip}}
+        cmp     r1, #0
+        moveq   r0, #0
+        bxeq    lr
+        sub     r1, r0, r1
+        cmp     r1, r2
+        addls   r0, ip, r1, lsl #3
+        bxls    lr
+        b       str_loop
+    """, str_rec_lookup_va)
+    assert len(str_rec_lookup) == 64 and len(str_rec_lookup) <= 0x40, len(str_rec_lookup)
+    slot_a.extend(str_rec_lookup)
+
+    # Shared GVFF lookup helper (SLOT_A): resolves a GVFF id to its 16-byte directory entry address
+    # (r3, or 0 when out of range).  Same semantics as the stock IMG7 implementations at
+    # 0x03da63cc/6428/6484/64e0 plus one playback feature: while the playback film index at
+    # [[0x018d3a34]+0x437] is one of our custom indices 16..27, any stock 36x36 film badge id
+    # (0xff0003a9..0xff0003ba) resolves to our matching 36x36 OSD badge (0xff000ef2+k).
+    dir_adj = (SLOT_A_BASE + SLOT_A_GVFF_DIR_OFF) - 12
+    gvff_lookup_va = SLOT_A_BASE + len(slot_a)
+    gvff_lookup = asm(f"""
+        add     r3, r0, #0x1000000
+        movw    r2, #{GVFF_MAX_EXT_ID:#x}
+        cmp     r3, r2
+        bhi     gl_invalid
+        movw    r2, #{PB_BADGE_STOCK_FIRST:#x}
+        sub     r2, r3, r2
+        cmp     r2, #{PB_BADGE_STOCK_COUNT - 1:#x}
+        bhi     gl_dir
+        movw    r1, #0x3a34
+        movt    r1, #0x18d
+        ldr     r1, [r1]
+        movw    r2, #0x437
+        ldrsb   r2, [r1, r2]
+        sub     r2, r2, #{PB_CUSTOM_INDEX_BASE}
+        cmp     r2, #{MAX_TOTAL_CUSTOM - 1:#x}
+        bhi     gl_dir
+        add     r3, r2, #{(PB_OSD_GVFF_BASE & 0xFFFFFF) - 0xEC4:#x}
+        b       gl_use_ext
+      gl_dir:
+        movw    r2, #0xec4
+        cmp     r3, r2
+        bhi     gl_ext
+        beq     gl_special
+        movw    r1, #0x896c
+        movt    r1, #0x1e
+        b       gl_done
+      gl_special:
+        movw    r1, #0xfec0
+        movt    r1, #0x73
+        mov     r3, #0
+        b       gl_done
+      gl_ext:
+        sub     r3, r3, r2
+      gl_use_ext:
+        movw    r1, #{(dir_adj) & 0xFFFF}
+        movt    r1, #{(dir_adj) >> 16}
+      gl_done:
+        movw    r2, #12
+        mla     r3, r2, r3, r1
+        bx      lr
+      gl_invalid:
+        mov     r3, #0
+        bx      lr
+    """, gvff_lookup_va)
+    slot_a.extend(gvff_lookup)
+    slot_a.extend(bytes((-len(slot_a)) % 4))
+
     # Align end of static UI/GVFF section to 64 B before donor ISP data
     slot_a.extend(bytes((-len(slot_a)) % 64))
     assert SLOT_A_BASE + len(slot_a) < SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(slot_a))
@@ -834,20 +929,24 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     img5[sd.SLOT7_SKIP_VA - B5 : sd.SLOT7_SKIP_VA - B5 + len(code7)] = code7
 
     # 6. Patch IMG7 GVFF lookups & guards (0x0ecd -> 0x0efd)
-    dir_adj = (SLOT_A_BASE + SLOT_A_GVFF_DIR_OFF) - 12
-    for entry_va, load_ins in [
-        (sd.GVFF_GET_W_VA,    "ldrh r0, [r3]"),
-        (sd.GVFF_GET_H_VA,    "ldrh r0, [r3, #2]"),
-        (sd.GVFF_GET_KIND_VA, "ldrb r0, [r3, #4]"),
-        (sd.GVFF_GET_PTR_VA,  "ldr r0, [r3, #8]"),
+    for entry_va, load_reg, load_ins in [
+        (sd.GVFF_GET_W_VA,    "r0", "ldrh r0, [r3]"),
+        (sd.GVFF_GET_H_VA,    "r0", "ldrh r0, [r3, #2]"),
+        (sd.GVFF_GET_KIND_VA, "r0", "ldrb r0, [r3, #4]"),
+        (sd.GVFF_GET_PTR_VA,  "r0", "ldr r0, [r3, #8]"),
     ]:
+        mnem, _, ops = load_ins.partition(" ")
+        cond_load = mnem + "ne " + ops
         stub = pad_nop(asm(f"""
-            add r3, r0, #0x1000000; movw r2, #{GVFF_MAX_EXT_ID:#x}; cmp r3, r2; movhi r0, #0; bxhi lr
-            movw r2, #0xec4; cmp r3, r2; subhi r3, r3, r2
-            movwhi r1, #{dir_adj & 0xFFFF}; movthi r1, #{dir_adj >> 16}
-            movweq r1, #0xfec0; movteq r1, #0x73; moveq r3, #0
-            movwlo r1, #0x896c; movtlo r1, #0x1e
-            mov r2, #12; mla r3, r2, r3, r1; {load_ins}; bx lr
+            push {{lr}}
+            movw r12, #{gvff_lookup_va & 0xFFFF}
+            movt r12, #{gvff_lookup_va >> 16}
+            blx  r12
+            pop  {{lr}}
+            cmp  r3, #0
+            {cond_load}
+            moveq r0, #0
+            bx lr
         """, entry_va), 92)
         img7[entry_va - B7 : entry_va - B7 + len(stub)] = stub
     for ga in sd.GVFF_GUARD_SITES:
@@ -855,8 +954,9 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
         ins = asm(f"movw r{reg}, #{GVFF_MAX_EXT_ID:#x}", ga)
         img7[ga - B7 : ga - B7 + 4] = ins
 
-    # 7. Clear reclaimed M1B IMG7 region [0x03dd81f0, 0x03dd9000), relocate M1B XPan aspect hook -> 0x03dd8f78,
-    #    and place unified_lang hook -> 0x03dd8fb0 (resolves 0x0400..0x0402 & 0x0cd4..0x0ceb for ALL languages!)
+    # 7. Clear reclaimed M1B IMG7 region [0x03dd81f0, 0x03dd9000) and relocate M1B XPan aspect hook ->
+    #    0x03dd8f8c; the old 64 B str_rec_lookup slot [0x03dd8fc0, 0x03dd9000) is left free for the
+    #    playback FilmMode decode hook (str_rec_lookup itself now lives in SLOT_A).
     assert origs[7][SD_LOADER_CAVE_VA - B7 : 0x03DD_9000 - B7] == bytes(0x03DD_9000 - SD_LOADER_CAVE_VA)
     assert bytes(m1b[7][XPAN_ASPECT_SITE_VA - B7 : XPAN_ASPECT_SITE_VA - B7 + 4]) == asm("bne 0x03dd8200", XPAN_ASPECT_SITE_VA)
     img7[SD_LOADER_CAVE_VA - B7 : 0x03DD_9000 - B7] = bytes(0x03DD_9000 - SD_LOADER_CAVE_VA)
@@ -883,27 +983,6 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     # Leave LANG_FUNC_VA (0x03da6240) 100% stock so 0x03da6240, 0x03da62c4, and 0x03da6338
     # all dispatch through the hooked 0x03da6210 / 0x03da5f7c / 0x03da61a4 native helpers.
     img7[0x03DA_1688 - B7 : 0x03DA_168C - B7] = origs[7][0x03DA_1688 - B7 : 0x03DA_168C - B7]
-    str_rec_lookup = asm(f"""
-        movw    r1, #{LANG_ID_VA & 0xFFFF}
-        movt    r1, #{LANG_ID_VA >> 16}
-        ldrb    r1, [r1]
-        cmp     r1, #{LANG_ID_ZH_CN}
-        movw    r3, #{str_range_tbl_va & 0xFFFF}
-        movt    r3, #{str_range_tbl_va >> 16}
-        addne   r3, r3, #48
-      str_loop:
-        ldmia   r3!, {{r1, r2, ip}}
-        cmp     r1, #0
-        moveq   r0, #0
-        bxeq    lr
-        sub     r1, r0, r1
-        cmp     r1, r2
-        addls   r0, ip, r1, lsl #3
-        bxls    lr
-        b       str_loop
-    """, LANG_HOOK_CAVE_VA)
-    assert len(str_rec_lookup) == 64 and len(str_rec_lookup) <= 0x40, len(str_rec_lookup)
-    img7[LANG_HOOK_CAVE_VA - B7 : LANG_HOOK_CAVE_VA + len(str_rec_lookup) - B7] = str_rec_lookup
 
     meta = {
         "menu_meta_va": menu_meta_va,
@@ -921,7 +1000,7 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
         "xpan_str_recs_va": xpan_str_recs_va,
         "raw_name_str_recs_va": raw_name_str_recs_va,
         "str_range_tbl_va": str_range_tbl_va,
-        "str_rec_lookup_va": LANG_HOOK_CAVE_VA,
+        "str_rec_lookup_va": str_rec_lookup_va,
         "new_ptrs": new_ptrs,
         "slot_a_pre_donor_len": len(slot_a),
     }

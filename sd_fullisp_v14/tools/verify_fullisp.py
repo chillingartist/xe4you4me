@@ -546,6 +546,49 @@ def verify_dr(q: Replay, s: Replay, z, counts: Counter) -> dict:
     return dict(live_0x90_examples=samples)
 
 
+def verify_playback_filmmode(orig7: bytes, patched7: bytes, counts: Counter) -> None:
+    """IMG7 0x0417cbbc playback FilmMode decoder: custom EXIF codes map to virtual indices 16..27."""
+    buf = 0x0500_0000
+    ret = buf + 0xF000
+
+    class Dec:
+        def __init__(self, img: bytes):
+            self.u = u = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+            u.mem_map(B7, (len(img) + 0xFFF) & ~0xFFF)
+            u.mem_write(B7, img)
+            u.mem_map(buf, 0x10000)
+
+        def run(self, fmode: int, sat: int = 0) -> int:
+            u = self.u
+            u.mem_write(buf, bytes(0x400))
+            u.reg_write(UC_ARM_REG_R0, buf)
+            u.reg_write(UC_ARM_REG_R1, fmode)
+            u.reg_write(UC_ARM_REG_R2, sat)
+            u.reg_write(UC_ARM_REG_SP, buf + 0x8000)
+            u.reg_write(UC_ARM_REG_LR, ret)
+            u.emu_start(0x0417CBBC, ret, count=4000)
+            assert u.reg_read(UC_ARM_REG_PC) == ret
+            return u.mem_read(buf + 0x3A3, 1)[0]
+
+    stock = Dec(orig7)
+    ours = Dec(patched7)
+    for fmode in (0x0, 0x100, 0x110, 0x120, 0x130, 0x200, 0x300, 0x400, 0x500, 0x501,
+                  0x600, 0x700, 0x800, 0x900, 0x90B, 0x1000, 0x8000):
+        for sat in (0, 0x300, 0x500, 0x502, 0x8000):
+            got, exp = ours.run(fmode, sat), stock.run(fmode, sat)
+            assert got == exp, (hex(fmode), hex(sat), hex(got), hex(exp))
+            counts["playback_filmmode_stock"] += 1
+    expect = {0xA00: 16, 0xB00: 17, **{0x901 + i: 18 + i for i in range(10)}}
+    for code, idx in expect.items():
+        for sat in (0, 0x300):
+            assert stock.run(code, sat) == 0xFF, (hex(code), hex(stock.run(code, sat)))
+            got = ours.run(code, sat)
+            assert got == idx, (hex(code), sat, hex(got), hex(idx))
+            counts["playback_filmmode_custom"] += 1
+    assert ours.run(0x900) == 0xF == stock.run(0x900)
+    print("[PASS] Playback FilmMode decoder: stock parity (85), NN/RA/L1..L10 -> virtual indices 16..27")
+
+
 def verify_isp(
     orig: dict[int, bytes],
     previous: dict[int, bytes],
@@ -707,7 +750,40 @@ def verify_isp(
                 q.route(initial, orig=initial)
             counts["custom_flog_c59_bypass"] += 1
 
+    # EXIF FilmMode (0x1401) getter 0x02167ebc: extended keys clamp to index 11 -> 0x500 (NS);
+    # the hook at 0x02167ff8 reports the active custom slot instead.
+    def film_mode(rep, mode_byte: int, idx: int, ctrl: tuple[int, ...]) -> int:
+        rep.u.mem_write(r7.CTRL_BASE_VA, struct.pack("<9I", *ctrl))
+        rep.u.mem_write(ctx, bytes(0x700))
+        rep.u.mem_write(ctx + 0x5B0, bytes([mode_byte]))
+        rep.u.mem_write(ctx + 0x5C4, bytes([idx]))
+        return rep.run(0x02167EBC, ctx)
+
+    zero = (0, 0, 0, 10, 0, 0, 0, 0, 0)
+    stock = (0, 0, 0, 10, 0, 0, 0, 0, 0)
+    for mode_byte in (2, 3, 0x21, 0x22, 0x2D):
+        for idx in range(32):
+            assert film_mode(q, mode_byte, idx, zero) == film_mode(s, mode_byte, idx, stock), (mode_byte, idx)
+            counts["exif_filmmode_stock"] += 1
+    expect = {1: 0xA00, 2: 0xB00, **{i: 0x901 + i - 3 for i in range(3, 13)}}
+    for slot_i, code in expect.items():
+        assert film_mode(q, 2, 11, (slot_i, 0, 0, 10, 0, 0, 0, 0, 0)) == code, (slot_i, hex(code))
+        counts["exif_filmmode_custom"] += 1
+    assert film_mode(q, 2, 11, zero) == 0x500  # stock index 11 with slot 0
+    # Movie uses CTRL[4]; RAW Conversion (CTRL[32] != 0) uses CTRL[8]
+    assert film_mode(q, 0x2D, 11, (1, 3, 0, 10, 0, 0, 0, 0, 0)) == 0x901
+    assert film_mode(q, 0x2D, 11, (3, 0, 0, 10, 0, 0, 0, 0, 0)) == 0x500
+    assert film_mode(q, 2, 11, (1, 0, 2, 10, 0, 0, 0, 0, 1)) == 0xB00
+    assert film_mode(q, 2, 11, (1, 0, 2, 10, 0, 0, 0, 0, 0)) == 0xA00
+    # Slot count clamp (count+2): slot 9 with only 1 SD LUT -> clamped 0 -> stock 0x500
+    assert film_mode(q, 2, 11, (9, 0, 0, 1, 0, 0, 0, 0, 0)) == 0x500
+    counts["exif_filmmode_custom"] += 4
+    print("[PASS] EXIF FilmMode getter: stock parity (160), NN/RA/L1..L10 codes, movie/RAW/clamp")
+
+    verify_playback_filmmode(orig[7], patched[7], counts)
+
     assert counts["stock_lut_isolation"] == 84 and counts["custom_flog_c59_bypass"] == 6
+    assert counts["playback_filmmode_stock"] == 85 and counts["playback_filmmode_custom"] == 24
     assert bytes(u.mem_read(SLOT_A_BASE, len(slot))) == slot
     assert bytes(u.mem_read(P, old.BANK_SIZE)) == params(stock_data)
     print("[PASS] stock LUT isolation (84), L1/L2 F-Log/color_en=0 bypass (6), SLOT_A & param bank preserved")

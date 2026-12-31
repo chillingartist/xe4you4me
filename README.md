@@ -9,7 +9,7 @@ English | [简体中文](README_ZH.md)
 > - Uses the **Zero-Flash SD Fast-Boot (`HYB2`)** architecture: internal NOR flash remains **100% stock X-E4 v2.01** with **zero NOR writes**. Powering on normally or removing the SD card immediately boots stock firmware.
 > - Experimental firmware modification carries inherent risks. Use at your own risk.
 > - **Important before powering off**: Switch the image aspect ratio back to a stock default ratio (e.g. `3:2` / `16:9` / `1:1`) **before** powering off to return to stock firmware. Leaving the camera on an added ratio (`4:3` / `5:4` / `65:24 (XPan)`) may cause stock firmware to freeze on the next normal boot. If that happens, hold the SD-boot combo to boot back into the SD system, switch back to a stock aspect ratio, and power off normally.
-> - **Film simulation persists too**: If you power off while an added film simulation (`NOSTALGIC Neg.` / `REALA ACE` / `L1`–`L10`) is selected and boot stock firmware next, stock does not recognise the extended setting value and shows `PRO Neg. Std` (`NS`). This is stock's fallback mapping for an out-of-range value, not firmware corruption; photos and `.RAF` files are unaffected. Switch back to a stock film simulation (e.g. `PROVIA`) before powering off to avoid it. JPEG/RAF EXIF `FilmMode` is likewise recorded as `0x500` (`PRO Neg. Std`).
+> - **Film simulation persists too**: If you power off while an added film simulation (`NOSTALGIC Neg.` / `REALA ACE` / `L1`–`L10`) is selected and boot stock firmware next, stock does not recognise the extended setting value and shows `PRO Neg. Std` (`NS`). This is stock's fallback mapping for an out-of-range value, not firmware corruption; photos and `.RAF` files are unaffected. Switch back to a stock film simulation (e.g. `PROVIA`) before powering off to avoid it. Photos shot on custom slots now record their own EXIF `FilmMode` (`NN` `0xA00`, `RA` `0xB00`, `L1`–`L10` `0x901`–`0x90A`); stock firmware does not know those codes, so it may show such photos without a film icon, but the files themselves are unaffected. On this firmware the playback decode hook maps those codes back to our own custom playback badges (`NN`, `RA`, `L1`–`L10`, drawn as 36×36 film badges) so custom photos show the matching custom icon on playback instead of a stock film icon.
 
 *(Note: GitHub does not allow `&` in repository URLs, so the repository slug is `xe4you4me` while the project title is **xe4you&4me**.)*
 
@@ -26,13 +26,15 @@ English | [简体中文](README_ZH.md)
 | **Chinese LUT Titles + TITLE Priority** | Loader embeds a UTF-8→UTF-16LE decoder so `TITLE` can be Chinese (≤28 chars); any non-empty `TITLE` is always preferred (no exFAT `~` short-name dependency), falling back to the filename stem. |
 | **Chinese LUT Title + Description** | `.cube` files can carry both `TITLE` (menu name line) and `DESCRIPTION` (menu description line), both UTF-8 Chinese (≤28 chars / ≤60 bytes); only without `DESCRIPTION` does it fall back to `SD /LUTS/<filename>`. |
 | **Optimal 16³ Fitting / SD Deploy Tooling** | `tools/xe4_lut16.py` fits 33³/65³ source LUTs to the X-E4 16³ 12-bit hardware table with anchored constrained least squares (clearly lower error than naive trilinear sampling); `deploy_sd.py` validates, cleans and deploys firmware + LUTS in one step. |
+| **EXIF FilmMode Tagging** | Photos shot on custom slots no longer record the stock `0x500` (`PRO Neg. Std`): the EXIF `FilmMode (0x1401)` getter (`IMG6 0x02167ebc`, return site `0x02167ff8` hooked via 12-byte IMG6 veneer → SLOT_A stub) reports the active slot — `NN` → `0xA00`, `RA` → `0xB00`, `L1`–`L10` → `0x901`–`0x90A` (same convention as X-T3 cfw / X-Pro3 EROS LUT rows; official stock slots unchanged). |
+| **Playback Custom Name & Icon** | The IMG7 playback FilmMode decoder (`0x0417cbbc`) returns `0xFF` (no film icon) for unknown codes; its default branch (`0x0417ccdc`) is hooked to a 52 B stub in the IMG7 code cave (`0x03dd8fc0`) that stores virtual playback indices `16`–`27` (`NN` → `16`, `RA` → `17`, `L1`–`L10` → `18`–`27`). A 12 B veneer in the last bytes of the same cave hooks the playback film predicate (`0x03a903e8`, via a SLOT_A stub) so those indices select the 36×36 film-badge item, and the shared GVFF lookup helper redirects stock film badges `0xff0003a9`–`0xff0003ba` to our synthesized 36×36 OSD badges `0xff000ef2`–`0xff000efd` (`NN`/`RA`/`L1`–`L10`). Result: playback shows the custom name badge for custom photos; stock photos and stock/unknown codes keep stock behaviour. (The playback display renders a film badge icon only — there is no text field for the long `TITLE` there.) |
 | **XPan Aspect Ratios** | Adds `L 4:3`, `L 5:4`, and `L 65:24` (XPan) aspect ratios with live-view crop, resolution labels, 9 GVFF vector icons, and AF-C tracking bbox fix. |
 | **Still + Movie + Playback RAW Conv** | Full support across Still, Movie (`0x0430`), and Playback **`RAW Conversion` (`0x067d`)** with right-aligned GVFF icon UI, cross-conversion between `L1`–`L10`, and clean Still/Movie/RAW slot isolation. |
 
 ### Verification Status
 - **`r13` core features** (SD Fast-Boot, XPan, `NN`/`RA` 3-layer ISP, colored banners, dynamic `/LUTS/*.cube`, Movie & RAW Conversion cross-conversion, clean `.RAF` RAW): **hardware-verified on X-E4**.
 - **`r14` EN/ZH language description switcher** (via `LANG_ID_VA = 0x01A6_D634`): **offline Unicorn-verified**, pending real-camera language-switch confirmation.
-- **Local `r15` workspace changes** (UTF-8 Chinese `TITLE`, always-prefer-`TITLE`, `DESCRIPTION` line, optimally fitted 16³ LUTs, `deploy_sd.py`): **offline Unicorn-verified only**, pending real-camera verification; checklist in [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md).
+- **Local `r15` workspace changes** (UTF-8 Chinese `TITLE`, always-prefer-`TITLE`, `DESCRIPTION` line, optimally fitted 16³ LUTs, `deploy_sd.py`, EXIF `FilmMode` tagging for custom slots, playback FilmMode decode hook + playback custom name/icon badges): **offline Unicorn-verified only**, pending real-camera verification; checklist in [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md).
 
 ---
 
@@ -69,8 +71,8 @@ Generated outputs:
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
 Current output hashes:
-- `ffinit.bin`: `43,584 B`, SHA-256 `d51736620d49daa3a551c2572f8aa6602f9c0ff464fa9ef6bcd0569cc243eee6`
-- `ffboot.bin`: `494,176 B`, SHA-256 `adb3d2529d267c32048d037c96c50694d51fb13a52adf63f4cd78db237408fa5`
+- `ffinit.bin`: `43,584 B`, SHA-256 `a2ec5e3a33c040713852841edb8533a41a6381f5df91dd50a96e2c0db45ab839`
+- `ffboot.bin`: `494,400 B`, SHA-256 `d93c3764bfeba9f207a60f8c85442f587af5b4c1941f71c501e68de80a568724`
 
 ### 4. Prepare `/LUTS` and Deploy to the SD Card
 ```bash

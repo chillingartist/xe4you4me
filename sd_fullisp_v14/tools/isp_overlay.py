@@ -156,6 +156,99 @@ def apply_r7_overlay(
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
 
+    # 1c. EXIF FilmMode (0x1401) getter hook stub in SLOT_A tail.
+    #     IMG6 0x02167ebc maps ctx[0x5c4] (film index) through jump table 0x2167f00; every extended
+    #     key 25..36 clamps to index 11 -> 0x500 (PRO Neg. Std / NS).  We hook that return site
+    #     (0x02167ff8 `mov r0, #0x500`) via a 12-byte IMG6 veneer (SLOT_A is outside direct ARM B
+    #     range of IMG6) and report the active custom slot instead:
+    #         slot 1  NN       -> 0xA00 (Nostalgic Neg., official)
+    #         slot 2  RA       -> 0xB00 (Reala Ace, official)
+    #         slot 3..12 L1..L10 -> 0x901..0x90A (X-T3 cfw / X-Pro3 EROS convention for LUT rows)
+    #     Slot 0 (stock) returns 0x500 unchanged.  Reads the same CTRL fields as get_active_slot:
+    #     raw conv uses [+8] when [+32] != 0, movie (ctx[0x5b0]==0x2d) uses [+4], else still [+0],
+    #     clamped by count+2.
+    buf.extend(bytes((-len(buf)) % 8))
+    exif_film_va = SLOT_A_BASE + len(buf)
+    exif_film_code = asm(f"""
+        ldrb   r1, [r0, #0x5b0]
+        movw   r2, #{r7.CTRL_BASE_VA & 0xFFFF}
+        movt   r2, #{r7.CTRL_BASE_VA >> 16}
+        ldr    r3, [r2, #32]
+        cmp    r3, #0
+        ldrne  r3, [r2, #8]
+        bne    clamp
+        cmp    r1, #0x2d
+        ldreq  r3, [r2, #4]
+        ldrne  r3, [r2, #0]
+      clamp:
+        ldr    r1, [r2, #12]
+        cmp    r1, #10
+        movhi  r1, #10
+        add    r1, r1, #2
+        cmp    r3, r1
+        movhi  r3, #0
+        cmp    r3, #0
+        beq    stock_500
+        cmp    r3, #1
+        moveq  r0, #0xa00
+        beq    done
+        cmp    r3, #2
+        movweq r0, #0xb00
+        beq    done
+        sub    r0, r3, #3
+        movw   r1, #0x901
+        add    r0, r1, r0
+        pop    {{r4, r5, fp, pc}}
+      stock_500:
+        mov    r0, #0x500
+      done:
+        pop    {{r4, r5, fp, pc}}
+    """, exif_film_va)
+    buf.extend(exif_film_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+
+    # 1d. Playback film-simulation predicate hook function (SLOT_A; IMG7 0x03a903e8 replaced by a
+    #     12-byte veneer at 0x03dd8ff4, the last 12 B of the IMG7 cave).  Stock compares the
+    #     playback photo film index ([[0x018d3a34]+0x437]) against one stock slot argument.
+    #     With our decode hook the stored index is 16..27 for custom rows; report them as stock
+    #     slot 14 (Classic Neg.) so the playback UI builds its 36x36 film-badge item, whose GVFF
+    #     id is then redirected to our custom badge by the GVFF lookup helper (r7_layout.py).
+    buf.extend(bytes((-len(buf)) % 8))
+    pb_pred_va = SLOT_A_BASE + len(buf)
+    pb_pred_code = asm(f"""
+        push    {{r4, r5, fp, lr}}
+        add     fp, sp, #0xc
+        mov     r4, r0
+        movw    r12, #{0x03A8D434 & 0xFFFF}
+        movt    r12, #{0x03A8D434 >> 16}
+        blx     r12
+        cmp     r0, #1
+        beq     pb_pred_zero
+        movw    r3, #0x3a34
+        movt    r3, #0x18d
+        ldr     r2, [r3]
+        movw    r3, #0x437
+        ldrsb   r0, [r2, r3]
+        sub     r1, r0, #{r7.PB_CUSTOM_INDEX_BASE}
+        cmp     r1, #{r7.MAX_TOTAL_CUSTOM - 1}
+        bhi     pb_pred_cmp
+        mov     r0, #14
+      pb_pred_cmp:
+        cmp     r0, r4
+        movne   r0, #0
+        moveq   r0, #1
+        pop     {{r4, r5, fp, pc}}
+      pb_pred_zero:
+        mov     r0, #0
+        pop     {{r4, r5, fp, pc}}
+    """, pb_pred_va)
+    buf.extend(pb_pred_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
     sd_code, sd_info = scl.assemble_sd_cube_loader(
         meta["menu_meta_va"], meta["sd_lit_va"], meta["sd_lit_offs"], meta["sd_kw_tbl_va"], utf8_va
@@ -374,6 +467,56 @@ def apply_r7_overlay(
         """)
         for s_va, cond in sites:
             hook7(s_va, c_va, f"hook_{cname}_{s_va:x}", f"{cond} {exit_va:#x}")
+
+    # (iv) Playback FilmMode decoder (IMG7 0x0417cbbc): maps EXIF FilmMode -> film index byte at
+    #      [r0, #0x3a3]; stock returns 0xff for every unknown code, so our custom EXIF codes
+    #      (0xA00 / 0xB00 / 0x901..0x90A) would show no film icon in playback.  Hook the default
+    #      branch (0x0417ccdc `mvn r3, #0`) and store our virtual playback indices 16..27:
+    #         NN (0xA00) -> 16              RA (0xB00) -> 17
+    #         L1..L10 (0x901..0x90A) -> 18..27
+    #      The playback film predicate (0x03a903e8) treats 16..27 as stock slot 14, and the GVFF
+    #      lookup helper redirects the stock 36x36 film badge to our matching 36x36 OSD badge
+    #      (0xff000ef2..0xff000efd: NN/RA/L1..L10), so playback shows our custom name badge.
+    #      Stock codes / unknown codes keep stock behaviour.  r1 = FilmMode is still intact at the
+    #      default branch; r2 = Saturation is scratch here (caller-saved).
+    #      Stub lives at 0x03dd8fc0 (64 B cave freed by moving str_rec_lookup to SLOT_A);
+    #      the last 12 B (0x03dd8ff4) host the predicate hook veneer.
+    pb_film_va = r7.PB_FILM_CAVE_VA
+    pb_film_code = asm(f"""
+        sub   r2, r1, #0x900
+        cmp   r2, #10
+        addls r3, r2, #{r7.PB_CUSTOM_INDEX_BASE + 1:#x}
+        bls   pb_store
+        cmp   r2, #0x100
+        moveq r3, #{r7.PB_CUSTOM_INDEX_BASE:#x}
+        beq   pb_store
+        cmp   r2, #0x200
+        moveq r3, #{r7.PB_CUSTOM_INDEX_BASE + 1:#x}
+        beq   pb_store
+        mvn   r3, #0
+      pb_store:
+        strb  r3, [r0, #0x3a3]
+        b     0x0417cc48
+    """, pb_film_va)
+    assert len(pb_film_code) == 52, len(pb_film_code)
+    pb_off = pb_film_va - B7
+    assert origs[7][pb_off : pb_off + len(pb_film_code)] == bytes(len(pb_film_code)), "IMG7 playback cave not zero"
+    assert img7_p[pb_off : pb_off + len(pb_film_code)] == bytes(len(pb_film_code)), "IMG7 playback cave already used"
+    img7_p[pb_off : pb_off + len(pb_film_code)] = pb_film_code
+    syms["pb_film_hook"] = pb_film_va
+    hook7(r7.PB_FILM_SITE_VA, pb_film_va, "hook_playback_filmmode", "mvn r3, #0")
+    pb_pred_veneer = asm(f"""
+        movw ip, #{pb_pred_va & 0xFFFF}
+        movt ip, #{pb_pred_va >> 16}
+        bx   ip
+    """, r7.PB_PRED_CAVE_VA)
+    assert len(pb_pred_veneer) == 12, len(pb_pred_veneer)
+    pv_off = r7.PB_PRED_CAVE_VA - B7
+    assert origs[7][pv_off : pv_off + 12] == bytes(12), "IMG7 predicate veneer cave not zero"
+    assert img7_p[pv_off : pv_off + 12] == bytes(12), "IMG7 predicate veneer cave already used"
+    img7_p[pv_off : pv_off + 12] = pb_pred_veneer
+    syms["pb_pred_hook"] = pb_pred_va
+    hook7(r7.PB_PRED_SITE_VA, r7.PB_PRED_CAVE_VA, "hook_playback_filmpred", "push {r4, r5, fp, lr}")
 
     patched[7] = bytes(img7_p)
 
@@ -1448,6 +1591,17 @@ def apply_r7_overlay(
     """)
     for i, site_va in enumerate(r7.RAW_DEV_ENTER_SITES):
         hook6(site_va, raw_dev_enter, f"hook_raw_dev_enter_{i}", "mov r0, #0x9e", True)
+
+    # 13. EXIF FilmMode (0x1401) getter hook: 0x02167ff8 `mov r0, #0x500` -> 12-byte IMG6 veneer
+    #     (last 12 bytes of IMG6_b cave) -> SLOT_A stub.  Must run after all other stub6_b allocations.
+    exif_veneer = stub6_b("exif_film_veneer", f"""
+        movw ip, #{exif_film_va & 0xFFFF}
+        movt ip, #{exif_film_va >> 16}
+        bx   ip
+    """)
+    syms["exif_film_hook"] = exif_film_va
+    syms["exif_film_veneer"] = exif_veneer
+    hook6(0x02167FF8, exif_veneer, "hook_exif_filmmode", "mov r0, #0x500")
 
     # Safety assertions: preserve IMG5 stock 0x012ac220..0x012ac248 & M1B XPan 0x013d9e60..0x013d9efb
     assert img5[0x012A_C220 - B5 : 0x012A_C248 - B5] == orig_img5[0x012A_C220 - B5 : 0x012A_C248 - B5]

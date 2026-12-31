@@ -491,6 +491,72 @@ def verify_all_unicorn(
             assert uc.reg_read(UC_ARM_REG_R0) == exp_val
     print("  [PASS] Test 8: all 63 GVFF IDs (9 XPan + 48 Film Sim + 6 banners 0xec5..0xf03) valid outside IMG1 & SD cave")
 
+    # Test 8b: Playback custom film badge: predicate hook (0x03a903e8) + GVFF lookup redirect
+    uc.mem_map(0x018D_0000, 0x0001_0000)
+    PB_STRUCT = 0x018D_8000
+    uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
+    orig_disp = bytes(uc.mem_read(0x03A8_D434, 16))
+    DISP_FLAG = 0x018D_E000
+    # Replace 0x03a8d434 once (before any emulation, so no TB-cache issue) with a stub that returns
+    # the word at DISP_FLAG: that models the UI mode check for both 0 (normal) and 1 (inactive).
+    uc.mem_write(0x03A8_D434, asm(f"""
+        movw    r0, #{DISP_FLAG & 0xFFFF}
+        movt    r0, #{DISP_FLAG >> 16}
+        ldr     r0, [r0]
+        bx      lr
+    """, 0x03A8_D434))
+
+    def _run_pred(idx: int, arg: int, disp: int) -> int:
+        uc.mem_write(PB_STRUCT + 0x437, bytes([idx & 0xFF]))
+        uc.mem_write(DISP_FLAG, struct.pack("<I", disp))
+        uc.reg_write(UC_ARM_REG_R0, arg)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(r7.PB_PRED_SITE_VA, RET, count=200)
+        assert uc.reg_read(UC_ARM_REG_PC) == RET
+        return uc.reg_read(UC_ARM_REG_R0)
+
+    try:
+        for disp in (0, 1):
+            for idx in list(range(0, 16)) + [0xFF]:
+                for arg in list(range(0, 16)) + [0xFFFFFFFF]:
+                    want = 1 if (disp == 0 and ((idx == 0xFF and arg == 0xFFFFFFFF) or idx == arg)) else 0
+                    got = _run_pred(idx, arg, disp)
+                    assert got == want, (disp, idx, arg, got, want)
+            for idx in range(16, 28):
+                for arg in list(range(0, 16)) + [0xFFFFFFFF]:
+                    want = 1 if (disp == 0 and arg == 14) else 0
+                    got = _run_pred(idx, arg, disp)
+                    assert got == want, (disp, idx, arg, got, want)
+    finally:
+        uc.mem_write(0x03A8_D434, orig_disp)
+
+    def _gvff(gid: int, idx: int):
+        uc.mem_write(PB_STRUCT + 0x437, bytes([idx & 0xFF]))
+        vals = []
+        for fn_va, exp_kind in ((sd.GVFF_GET_W_VA, "w"), (sd.GVFF_GET_H_VA, "h"), (sd.GVFF_GET_KIND_VA, "k"), (sd.GVFF_GET_PTR_VA, "p")):
+            uc.reg_write(UC_ARM_REG_R0, gid); uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+            uc.emu_start(fn_va, RET, count=1000)
+            vals.append(uc.reg_read(UC_ARM_REG_R0))
+        return tuple(vals)
+
+    # Stock badge ids 0xff0003a9..0xff0003ba redirect to our 36x36 OSD badges 0xff000ef2+k
+    for idx in range(16, 28):
+        k = idx - 16
+        osp = _gvff(r7.PB_OSD_GVFF_BASE + k, 0)
+        assert osp[0] == 36 and osp[1] == 36 and osp[2] == 1 and osp[3] != 0, (idx, osp)
+        for stock_id in range(0xFF00_03A9, 0xFF00_03BB):
+            assert _gvff(stock_id, idx) == osp, (hex(stock_id), idx)
+        # non-badge ids and out-of-range ids unaffected by custom index
+        assert _gvff(0xFF00_0186, idx) == _gvff(0xFF00_0186, 0)
+        assert _gvff(0xFF00_0ECE + k, idx) == _gvff(0xFF00_0ECE + k, 0)
+    # Stock / unknown film index leaves badges on stock resolution
+    stock_badge = _gvff(0xFF00_03A9, 0)
+    assert stock_badge[3] != 0 and stock_badge != _gvff(r7.PB_OSD_GVFF_BASE, 0)
+    for idx in list(range(0, 16)) + [0xFF]:
+        assert _gvff(0xFF00_03A9, idx) == stock_badge, idx
+    assert _gvff(0xFF00_1000, 16)[0] == 0 and _gvff(0xFF00_1000, 0)[0] == 0
+    print("  [PASS] Test 8b: playback predicate hook (custom 16..27 -> slot 14, stock parity) & custom 36x36 badge redirect")
+
     # Test 9: 0x01ff25ac..0x01ff25bc hardware 3D LUT enable hook (slots 1..12)
     FRAME_SP = SP - 16
     def _run_lut_en(ctx_144: int, ctx_5a: int, id_val: int, c59: int, flog: int, r5_val: int) -> int:

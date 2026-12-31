@@ -97,7 +97,9 @@ def verify_all_unicorn(
     # Map RAM regions in Unicorn
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     uc.mem_map(0x0000_0000, 0x0010_0000)  # loader + stub + meta + 0x40000 staging
-    uc.mem_map(0x00E8_0000, 0x000A_0000)  # CTRL + SLOT_A + SD_LUT_POOL + SD_SCRATCH
+    uc.mem_map(0x00E2_0000, 0x0006_0000)  # Slot 3 (0x00e20400..0x00e444e0) + .bss low
+    uc.mem_write(r7.B3, origs[3])
+    uc.mem_map(0x00E8_0000, 0x000A_0000)  # Slot 3 .bss top + CTRL + SLOT_A + SD_LUT_POOL + SD_SCRATCH
     uc.mem_map(0x01A6_D000, 0x0000_1000)  # LANG_ID_VA (0x01a6d634)
     uc.mem_write(r7.LANG_ID_VA, bytes([r7.LANG_ID_ZH_CN]))
     uc.mem_map(0x01A7_0000, 0x0000_1000)  # MODE_FLAG_VA
@@ -133,11 +135,11 @@ def verify_all_unicorn(
     assert uc.reg_read(UC_ARM_REG_PC) == OS_ENTRY
     assert struct.unpack("<I", uc.mem_read(hyb2.HYB2_READY_FLAG, 4))[0] == 1
     assert bytes(uc.mem_read(r7.CTRL_BASE_VA, r7.CTRL_SIZE)) == bytes(r7.CTRL_SIZE)
-    for slot, base in [(1, B1), (5, B5), (6, B6), (7, B7)]:
+    for slot, base in [(1, B1), (3, r7.B3), (5, B5), (6, B6), (7, B7)]:
         assert bytes(uc.mem_read(base, len(expected_patched[slot]))) == expected_patched[slot], f"RAM mismatch slot {slot}"
     # Mark SD_LOAD_STATE=2 for Tests 3..17 (Test 18 resets & exercises live loader)
     uc.mem_write(SD_LOAD_STATE_VA, struct.pack("<I", 2))
-    print("  [PASS] Test 2: hyb2_stage + hyb2_verify_patch zeroed full 36 B control block (incl. IN_RAW_DEV_VA) & patched IMG1/5/6/7 byte-exact")
+    print("  [PASS] Test 2: hyb2_stage + hyb2_verify_patch zeroed full 36 B control block (incl. IN_RAW_DEV_VA) & patched IMG1/3/5/6/7 byte-exact")
 
     # Test 3: Dynamic hwlut_get_count() & hwlut_get_ptr() for count=0, count=5, count=99 (clamped to 10)
     for raw_cnt, exp_cnt in ((0, 4), (5, 9), (99, 14)):
@@ -954,6 +956,10 @@ def verify_all_unicorn(
         ("A:\\LUTS\\HID.CUB",      0x02, b"hidden"),
         ("A:\\LUTS\\SYS.CUB",      0x04, b"system"),
         ("A:\\LUTS\\VOL.CUB",      0x08, b"volume"),
+        ("A:\\LUTS\\.ub~",         0x20, b"\x00\x05\x16\x07appledouble"),
+        ("A:\\LUTS\\._01_LUT.CUB", 0x20, b"\x00\x05\x16\x07appledouble"),
+        ("A:\\LUTS\\.DS_Store",    0x20, b"Bud1"),
+        ("A:\\LUTS\\.hidden.c~b",  0x20, _make_cube(2, lambda r, g, b: (r, g, b))),
     ]
     uc.mem_write(SD_LOAD_STATE_VA, bytes(4))
     assert _run_loader(files_full, mounted=4) == (2, 4)
@@ -980,4 +986,154 @@ def verify_all_unicorn(
         uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
         uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
         assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == want_ds, (i, _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)))
-    print("  [PASS] Test 18: SD /LUTS/*.cube/.cub/.ub~/.c~b loader (retry, empty, 5 mixed, 12->10 cap, real X-E4 FAT32/exFAT full paths)")
+    print("  [PASS] Test 18: SD /LUTS/*.cube/.cub/.ub~/.c~b loader (retry, empty, 5 mixed, 12->10 cap, real X-E4 FAT32/exFAT full paths & dot-files)")
+
+    # Test 19: Real X-E4 Slot 3 PrFILE2 exFAT cross-sector 2-sector scratch + 3-char prefix short-name order
+    # 19a: Emulate patched 0x00e389d0 & 0x00e3af48 -> 0x00e3cd8c across a 512B sector boundary
+    S3_SCRATCH_2SEC = 0x0800_9000  # 1,024 B contiguous 2-sector scratch ([0x00e82da0])
+    S3_FS_TABLE     = 0x0800_A000  # PrFILE2 mount table & hash workspace ([0x00e82dac])
+    uc.mem_write(0x00E8_2DA0, struct.pack("<I", S3_SCRATCH_2SEC))
+    uc.mem_write(0x00E8_2DAC, struct.pack("<I", S3_FS_TABLE))
+    uc.mem_write(0x00E8_2DE0, bytes(4))  # clear LBA tag
+    fs0 = bytearray(0xA0)
+    struct.pack_into("<H", fs0, 0x1C, 512)   # bytes_per_sector = 512
+    struct.pack_into("<I", fs0, 0x30, 100)   # data_start_lba = 100
+    struct.pack_into("<H", fs0, 0x48, 64)    # sectors_per_cluster = 64
+    fs0[0x4B] = 3                            # fs_type = 3 (exFAT)
+    uc.mem_write(S3_FS_TABLE, bytes(fs0))
+
+    sec_pair = bytes([i & 0xFF for i in range(512)]) + bytes([(0xA0 ^ (i & 0xFF)) for i in range(512)])
+    s3_io = {"read2_calls": 0, "pool_calls": 0}
+
+    def _s3_io_hook(uc_i, addr, size, _):
+        if addr == 0x00E2_51C4:
+            assert uc_i.reg_read(UC_ARM_REG_R0) == 0
+            assert uc_i.reg_read(UC_ARM_REG_R1) == 103
+            assert uc_i.reg_read(UC_ARM_REG_R2) == 2
+            dst = uc_i.reg_read(UC_ARM_REG_R3)
+            assert dst == S3_SCRATCH_2SEC
+            uc_i.mem_write(dst, sec_pair)
+            s3_io["read2_calls"] += 1
+            uc_i.reg_write(UC_ARM_REG_R0, 0)
+            uc_i.reg_write(UC_ARM_REG_PC, uc_i.reg_read(UC_ARM_REG_LR))
+        elif addr == 0x00E4_1F34:
+            s3_io["pool_calls"] += 1
+            raise AssertionError("exFAT count=2 read fell back to single-block cache pool 0x00e41f34!")
+
+    h_s3_a = uc.hook_add(UC_HOOK_CODE, _s3_io_hook, begin=0x00E2_51C4, end=0x00E2_51C4)
+    h_s3_b = uc.hook_add(UC_HOOK_CODE, _s3_io_hook, begin=0x00E4_1F34, end=0x00E4_1F34)
+    uc.ctl_flush_tb()
+
+    # Site 1: 0x00e389d0..0x00e389ec (even when caller's [fp - 0x8c] == 0!)
+    FP_S3 = SP - 0x100
+    uc.mem_write(FP_S3 - 0x8C, struct.pack("<I", 0))
+    uc.mem_write(FP_S3 - 0x58, struct.pack("<I", 0xDEAD_BEEF))
+    uc.mem_write(S3_SCRATCH_2SEC, bytes(1024))
+    uc.reg_write(UC_ARM_REG_FP, FP_S3); uc.reg_write(UC_ARM_REG_SP, FP_S3 - 0xC0)
+    uc.reg_write(UC_ARM_REG_R5, 0); uc.reg_write(UC_ARM_REG_R0, 103)
+    uc.emu_start(r7.SLOT3_EXFAT_SCAN_SCRATCH_VA, 0x00E3_89EC, count=5000)
+    assert uc.reg_read(UC_ARM_REG_R0) == S3_SCRATCH_2SEC
+    assert struct.unpack("<I", uc.mem_read(FP_S3 - 0x58, 4))[0] == 0
+    assert bytes(uc.mem_read(S3_SCRATCH_2SEC, 1024)) == sec_pair
+    assert s3_io == {"read2_calls": 1, "pool_calls": 0}
+    assert struct.unpack("<I", uc.mem_read(0x00E8_2DE0, 4))[0] == 103
+
+    # Site 2: 0x00e3af48..0x00e3af64 on same LBA hits [0x00e82de0] tag with 0 extra reads, and re-reads on new LBA
+    uc.mem_write(FP_S3 - 0x28, struct.pack("<I", 0xDEAD_BEEF))
+    uc.reg_write(UC_ARM_REG_FP, FP_S3); uc.reg_write(UC_ARM_REG_SP, FP_S3 - 0xC0)
+    uc.reg_write(UC_ARM_REG_R6, 0); uc.reg_write(UC_ARM_REG_R0, 103)
+    uc.emu_start(r7.SLOT3_EXFAT_ATTR_SCRATCH_VA, 0x00E3_AF64, count=5000)
+    assert uc.reg_read(UC_ARM_REG_R0) == S3_SCRATCH_2SEC
+    assert s3_io == {"read2_calls": 1, "pool_calls": 0}
+    uc.mem_write(0x00E8_2DE0, bytes(4))  # invalidate tag to force physical read from 0x00e3af48 too
+    uc.mem_write(S3_SCRATCH_2SEC, bytes(1024))
+    uc.reg_write(UC_ARM_REG_FP, FP_S3); uc.reg_write(UC_ARM_REG_SP, FP_S3 - 0xC0)
+    uc.reg_write(UC_ARM_REG_R6, 0); uc.reg_write(UC_ARM_REG_R0, 103)
+    uc.emu_start(r7.SLOT3_EXFAT_ATTR_SCRATCH_VA, 0x00E3_AF64, count=5000)
+    assert uc.reg_read(UC_ARM_REG_R0) == S3_SCRATCH_2SEC
+    assert bytes(uc.mem_read(S3_SCRATCH_2SEC, 1024)) == sec_pair
+    assert s3_io == {"read2_calls": 2, "pool_calls": 0}
+    uc.hook_del(h_s3_a); uc.hook_del(h_s3_b)
+
+    # 19b: Emulate real Slot 3 0x00e35c90 on 10 numbered exFAT .cube files + edge cases -> feed into sd_cube_loader
+    def _s3_short_name(fname: str) -> tuple[str, bytes]:
+        u16 = fname.encode("utf-16le")
+        nchars = len(fname)
+        nents = (nchars + 14) // 15
+        ebuf = bytearray(nents * 32)
+        for ei in range(nents):
+            ebuf[ei * 32] = 0xC1
+            ch = u16[ei * 30 : (ei + 1) * 30]
+            ebuf[ei * 32 + 2 : ei * 32 + 2 + len(ch)] = ch
+        uc.mem_write(0x0800_6000, bytes(ebuf))
+        desc = bytearray(0x20)
+        struct.pack_into("<II", desc, 0, 0x0800_6000, nchars)
+        struct.pack_into("<I", desc, 0x10, 0)
+        uc.mem_write(0x0800_5F00, bytes(desc))
+        uc.mem_write(0x0800_5F80, b" " * 16)
+        uc.reg_write(UC_ARM_REG_R0, 0x0800_5F00)
+        uc.reg_write(UC_ARM_REG_R1, 0x0800_5F80)
+        uc.reg_write(UC_ARM_REG_R2, 0x0800_5F88)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(0x00E3_5C90, RET, count=50_000)
+        raw11 = bytes(uc.mem_read(0x0800_5F80, 11))
+        stem = raw11[:8].decode("latin1").rstrip(" ")
+        ext = raw11[8:11].decode("latin1").rstrip(" ")
+        return (f"{stem}.{ext}" if ext else stem), raw11
+
+    real_10_specs = [
+        ("01_KodaK64.cube",    "01 Kodachrome 64"),
+        ("02_Portra400.cube",  "02 Portra 400"),
+        ("03_Amber.cube",      "03 Kodak Amber"),
+        ("04_Cine800T.cube",   "04 CineStill 800T"),
+        ("05_Pro400H.cube",    "05 Fuji Pro 400H"),
+        ("06_RicohPos.cube",   "06 Ricoh GR Pos"),
+        ("07_RicohNeg.cube",   "07 Ricoh GR Neg"),
+        ("08_ClassicNeg.cube", "08 Classic Neg"),
+        ("09_Gold200.cube",    "09 Kodak Gold 200"),
+        ("10_V3_500T.cube",    "10 Vision3 500T"),
+    ]
+    short_10 = []
+    for fn, title in real_10_specs:
+        sh, raw11 = _s3_short_name(fn)
+        assert " " not in sh and sh.lower().endswith(".ub~"), (fn, sh)
+        if fn == "03_Amber.cube":
+            assert sh == "03_Amber.ub~"
+        else:
+            assert sh.startswith(fn[:3] + "~") and len(sh.split(".")[0]) == 8, (fn, sh)
+        short_10.append((sh, title, raw11))
+    assert [s.lower() for s, _, _ in short_10] == sorted(s.lower() for s, _, _ in short_10), short_10
+
+    # Edge cases: AppleDouble dot-file, space/symbol/dot/Unicode in first 3 chars
+    assert _s3_short_name("._01_KodaK64.cube")[0] == ".ub~"
+    sh_sp, _ = _s3_short_name("01 Longer Space.cube")
+    assert sh_sp.startswith("0~") and " " not in sh_sp, sh_sp
+    sh_sym, _ = _s3_short_name("a+b+cdefgh.cube")
+    assert sh_sym.startswith("a~") and "+" not in sh_sym, sh_sym
+    assert _s3_short_name("a.b.cdefgh.cube")[0] == "a.ub~"
+    sh_uni, _ = _s3_short_name("0胶片模拟12345.cube")
+    assert sh_uni.startswith("0~"), sh_uni
+    assert _s3_short_name("LUT1.cube")[0] == "LUT1.c~b"
+
+    # Scramble directory order + inject non-hidden AppleDouble ".ub~" & "._05_Pro400H.cube", then run sd_cube_loader
+    scrambled_idx = [4, 2, 9, 0, 7, 1, 8, 5, 3, 6]
+    exfat_dir = [(f"A:\\LUTS\\.ub~", 0x20, b"\x00\x05\x16\x07appledouble")]
+    for idx in scrambled_idx:
+        sh, title, _ = short_10[idx]
+        v = (idx + 1) / 16.0
+        exfat_dir.append((f"A:\\LUTS\\{sh}", 0x20, _make_cube(2, lambda r, g, b, v=v: (v, g, b), title=title)))
+    exfat_dir.append(("A:\\LUTS\\.ub~", 0x20, b"\x00\x05\x16\x07appledouble2"))
+    uc.mem_write(SD_LOAD_STATE_VA, bytes(4))
+    assert _run_loader(exfat_dir, mounted=4) == (2, 10)
+    for i, (sh, want_title, _) in enumerate(short_10):
+        n_rid = r7.STR_NAME_BASE_RID + 2 + i
+        d_rid = r7.STR_DESC_BASE_RID + 2 + i
+        uc.reg_write(UC_ARM_REG_R0, n_rid); uc.reg_write(UC_ARM_REG_R1, 0)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
+        assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == want_title, (i, sh, _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)))
+        uc.reg_write(UC_ARM_REG_R0, d_rid); uc.reg_write(UC_ARM_REG_R1, 0)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
+        assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == f"SD /LUTS/{sh}"
+    print("  [PASS] Test 19: Real Slot 3 exFAT cross-sector 2-sector scratch (0x00e389d0/0x00e3af48) & 01_..10_ short-name ordering")

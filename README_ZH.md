@@ -64,8 +64,8 @@ python -B build.py --check
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
 `r14` 参考校验值：
-- `ffinit.bin`：`43,584 B`，SHA-256 `a8fc23abd71b7f229938a206d62575d7bb2797b206e91a927e8ee8ed8f7a62a7`
-- `ffboot.bin`：`493,972 B`，SHA-256 `0b199cc229c4613046cbe537a9a52649cd291ac251cda4c93933e329e91b815f`
+- `ffinit.bin`：`43,584 B`，SHA-256 `43755c44f404e9d59e5da9b3b1ff31f9c3f613466b614a09b0af57bd6f7669b8`
+- `ffboot.bin`：`494,048 B`，SHA-256 `b248f43acb3c2986408729cf5da21c785a0412d6e092406bb3f33f4ff8188c4a`
 
 ---
 
@@ -87,7 +87,7 @@ python -B build.py --check
 ## 离线验证说明
 
 `build.py` 会自动执行完整验证流程：
-- **18/18 Unicorn ARM32 测试**（`sd_fullisp_v14/tools/test_sd14.py`）：菜单重定位、GVFF 图标、350×68 横幅、`RAW处理` 右对齐、Still/Movie/RAW 独立状态机、`IN_RAW_DEV_VA` 开关、中英文语言切换描述、`SD /LUTS/*.cube` 加载器与 F-Log/color_en 旁路隔离；
+- **19/19 Unicorn ARM32 测试**（`sd_fullisp_v14/tools/test_sd14.py`）：菜单重定位、GVFF 图标、350×68 横幅、`RAW处理` 右对齐、Still/Movie/RAW 独立状态机、`IN_RAW_DEV_VA` 开关、中英文语言切换描述、`SD /LUTS/*.cube` 加载器（含全路径 `._*`/`.ub~` 隐藏文件过滤）、Slot 3 exFAT 跨扇区双扇区缓冲与 `01_..10_` 排序还原，以及 F-Log/color_en 旁路隔离；
 - **X-M5 ARM64 原生回放对照**（`verify_fullisp.py` + `xm5_native.py`）：逐条比对 X-M5 v1.30 色彩矩阵、C/AB 表与 B2 色调曲线；
 - **HYB2 Payload CRC 与 SD 启动桩检查**：确保 `ffinit.bin` / `ffboot.bin` 校验与布局无误，且未触及 `IMG1` 与原厂参数库；
 - *（如果本地不存在早期里程碑 `output/XE4_NN_RA_v201/FWUP0026.DAT`，脚本会自动跳过可选的 legacy M1 对照检查。）*

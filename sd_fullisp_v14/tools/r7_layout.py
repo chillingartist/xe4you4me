@@ -19,6 +19,19 @@ import gvff_resources as G
 import lut_tools
 
 B1, B5, B6, B7 = hyb2.B1, hyb2.B5, hyb2.B6, hyb2.B7
+B3 = 0x00E2_0400  # Slot 3 (PrFILE2 FAT/exFAT FS driver, loaded by Stage-2 0x00000e0c before hyb2_verify_patch)
+SLOT3_FLASH_OFF = 0x0016_0000
+SLOT3_TEXT_LEN  = 0x0002_40E0
+SLOT3_BSS_BASE  = 0x00E4_44E0
+SLOT3_BSS_LEN   = 0x0003_E940
+SLOT3_FLASH_CAP = 0x0004_0000
+
+# Stock X-E4 v2.01 Slot 3 PrFILE2 exFAT patch sites (pure-RAM via HYB2 regions)
+SLOT3_EXFAT_SCAN_SCRATCH_VA = 0x00E3_89D0  # 0x00e38940 count=2 dir scan: ldr r3,[fp,#-0x8c] -> mov r3,#1
+SLOT3_EXFAT_ATTR_SCRATCH_VA = 0x00E3_AF48  # 0x00e3acd0 count=2 FINDDATA extract: mov r3,#0 -> mov r3,#1
+SLOT3_EXFAT_SHORT_HASH_VA   = 0x00E3_5E2C  # 0x00e35c90 >8-char exFAT stem hash -> 3-char prefix stub
+SLOT3_EXFAT_SHORT_RESUME_VA = 0x00E3_5E44  # resume point in 0x00e35c90 after stem hash
+SLOT3_MEMCPY_VA             = 0x00E4_0EFC  # Slot 3 memcpy(dst=r0, src=r1, len=r2)
 HYB2_STUB_BASE = hyb2.HYB2_STUB_BASE
 HYB2_META_BASE = hyb2.HYB2_META_BASE
 HYB2_META_MAX = hyb2.HYB2_META_MAX
@@ -476,6 +489,19 @@ def extract_xm5_banners_and_synth_lut(root: Path, orig1: bytes) -> list[tuple[tu
 def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], dict[int, bytes], bytearray, dict]:
     """Build M1B base + r7 SLOT_A (NN/RA + 7 dynamic menus + 2 trans tables + 24 strings + 57 GVFF icons)."""
     origs, m1b = hyb2.build_xpan_ram_images(raw_stock)
+    stock_view = raw_stock.translate(sd.packer.COMPLEMENT)
+    slot3_desc = None
+    for d_off in range(0x1402D8, 0x140420, 36):
+        fields = struct.unpack_from("<9I", stock_view, d_off)
+        if fields[0] == 3:
+            slot3_desc = fields
+            break
+    assert slot3_desc is not None and slot3_desc[:7] == (
+        3, B3, SLOT3_TEXT_LEN, SLOT3_BSS_BASE, SLOT3_BSS_LEN, SLOT3_FLASH_OFF, SLOT3_FLASH_CAP,
+    ), slot3_desc
+    slot3_start = sd.packer.NATIVE + SLOT3_FLASH_OFF
+    orig3 = bytes(stock_view[slot3_start : slot3_start + SLOT3_TEXT_LEN])
+    origs[3] = orig3
     orig1, orig5 = origs[1], origs[5]
     img1 = bytearray(orig1)  # 100% stock IMG1
     img5 = bytearray(m1b[5])
@@ -895,4 +921,4 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
         "new_ptrs": new_ptrs,
         "slot_a_pre_donor_len": len(slot_a),
     }
-    return origs, {1: bytes(img1), 5: bytes(img5), 6: bytes(img6), 7: bytes(img7)}, slot_a, meta
+    return origs, {1: bytes(img1), 3: orig3, 5: bytes(img5), 6: bytes(img6), 7: bytes(img7)}, slot_a, meta

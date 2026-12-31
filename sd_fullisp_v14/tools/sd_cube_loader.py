@@ -158,16 +158,26 @@ def _emit_asm(
         ldrb    r2, [r8, #0x30]
         tst     r2, #0x1E
         bne     ml_find_loop
-        ldrb    r2, [r8]
+        mov     r0, r8
+        mov     r1, r8
+    ml_bn_l:
+        ldrb    r2, [r1], #1
+        cmp     r2, #0x5c                 @ '\\'
+        cmpne   r2, #'/'
+        moveq   r0, r1
+        cmp     r2, #0
+        bne     ml_bn_l
+        ldrb    r2, [r0]
         cmp     r2, #0
         cmpne   r2, #'.'
         beq     ml_find_loop
-        mov     r0, r8
+        str     r0, [sp, #4]
         bl      strlen_u32
         sub     r1, r0, #5
         cmp     r1, #33
         bhi     ml_find_loop
-        add     r9, r8, r0
+        ldr     r2, [sp, #4]
+        add     r9, r2, r0
         {_ladd('r7', 'ext_list')}
     ml_ext_l:
         ldrb    r6, [r7], #1
@@ -183,7 +193,7 @@ def _emit_asm(
         bne     ml_ext_l
         mov     r6, #0
     ml_ext_ok:
-        mov     r0, r8
+        ldr     r0, [sp, #4]
         mov     r1, r5
         bl      insert_candidate
         mov     r5, r0
@@ -199,10 +209,6 @@ def _emit_asm(
         bhs     ml_finalize
         mov     r3, #{CAND_STRIDE}
         mla     r9, r7, r3, r8
-        ldrb    r2, [r9, #1]
-        cmp     r2, #':'
-        moveq   r0, r9
-        beq     ml_open
         {_li('r0', SCRATCH_PATH)}
         mov     r4, r0
         {_ladd('r1', 'dir_prefix')}
@@ -525,14 +531,7 @@ def _emit_asm(
         subs    r8, r8, #1
         bne     pc_out_loop
 
-        ldr     r5, [sp, #12]             @ full path or bare filename
-        mov     r0, r5
-    pc_bn:
-        ldrb    r1, [r0], #1
-        cmp     r1, #0x5c                 @ '\\'
-        moveq   r5, r0
-        cmp     r1, #0
-        bne     pc_bn
+        ldr     r5, [sp, #12]             @ bare basename from SCRATCH_CANDS
         mov     r0, r5
         bl      has_tilde
         cmp     r0, #0

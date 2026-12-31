@@ -67,7 +67,7 @@ def main() -> None:
         print(f"  {k}: {v}")
 
     regions: list[tuple[int, bytes]] = []
-    for slot, base in [(1, B1), (5, B5), (6, B6), (7, B7)]:
+    for slot, base in [(1, B1), (3, r7.B3), (5, B5), (6, B6), (7, B7)]:
         slot_regs = hyb2.diff_regions(origs[slot], patched[slot], base)
         if slot == 1:
             assert len(slot_regs) == 0, f"Expected 0 IMG1 diff regions, got {len(slot_regs)}"
@@ -122,7 +122,7 @@ def main() -> None:
     assert patched[5][0x012A_C220 - B5 : 0x012A_C248 - B5] == origs[5][0x012A_C220 - B5 : 0x012A_C248 - B5]
     assert patched[5][0x013D_9E60 - B5 : 0x013D_9EFB - B5] == previous[5][0x013D_9E60 - B5 : 0x013D_9EFB - B5]
 
-    print("Running all 18 Unicorn ARM32 verification tests for r7...")
+    print("Running all 19 Unicorn ARM32 verification tests for r7...")
     verify_all_unicorn(stub, payload, meta_len, slot_a, origs, patched, syms, meta)
 
     # Patch X-E4 stage-2 loader (256 KiB) with 4 HYB2 hooks + green LED latch + stub + payload
@@ -176,6 +176,7 @@ def main() -> None:
             "On-camera Cortex-A7 ARM32 SD scanner reads A:\\LUTS\\*.cube/*.cub/*.ub~/*.c~b at first menu open (max 10 runtime slots in 0x00ec0000..0x00f10000).",
             "Fixed-point Q12 trilinear resampling verified <= 2 LSB max error vs float64 custom_lut.decode (<= 1 LSB on 33^3/65^3/17^3 unit-domain).",
             "r14 multi-language descriptions verified offline in Unicorn only; real-camera language-switch check required.",
+            "exFAT fix: Slot 3 PrFILE2 count=2 read-only directory readers (0x00e389d0 & 0x00e3af48) use 2-sector contiguous scratch buffer (use_scratch=1) so cross-sector directory entries are never dropped; 0x00e35c90 preserves 3-char ASCII [0-9A-Za-z_-] prefix + '~' + 4 hex hash digits for numbered 01_..10_ .cube files; sd_cube_loader filters leading-dot basenames on full A:\\LUTS\\... paths (._* AppleDouble / .ub~ / .DS_Store).",
         ],
         "xe4_stock_sha256": sdb.sha256_hex(raw_stock),
         "xm5_stock_sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c",
@@ -187,7 +188,7 @@ def main() -> None:
         "preloader_flag_e20008": 0,
         "film_sim_keys": "25..36 (Still/Movie), 18..29 (RAW Conv)",
         "hardware_verified": False,
-        "unicorn_tests_passed": "18/18",
+        "unicorn_tests_passed": "19/19",
         "img1_diff_regions": 0,
         "gvff_relocated_to_slot_a": meta["gvff_relocated"],
         "film_sim_gvff_icons": "48 (12 NN/RA/L1..L9/LX x Main/Direct/Q/OSD, 0xff000ece..0xff000efd) + 6 350x68 banners (0xff000efe..0xff000f03)",

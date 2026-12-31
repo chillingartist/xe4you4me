@@ -64,8 +64,8 @@ Generated outputs:
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
 Expected `r14` output hashes:
-- `ffinit.bin`: `43,584 B`, SHA-256 `a8fc23abd71b7f229938a206d62575d7bb2797b206e91a927e8ee8ed8f7a62a7`
-- `ffboot.bin`: `493,972 B`, SHA-256 `0b199cc229c4613046cbe537a9a52649cd291ac251cda4c93933e329e91b815f`
+- `ffinit.bin`: `43,584 B`, SHA-256 `43755c44f404e9d59e5da9b3b1ff31f9c3f613466b614a09b0af57bd6f7669b8`
+- `ffboot.bin`: `494,048 B`, SHA-256 `b248f43acb3c2986408729cf5da21c785a0412d6e092406bb3f33f4ff8188c4a`
 
 ---
 
@@ -87,7 +87,7 @@ Expected `r14` output hashes:
 ## Offline Verification
 
 `build.py` runs the full offline verification suite automatically:
-- **18/18 Unicorn ARM32 tests** (`sd_fullisp_v14/tools/test_sd14.py`): menu relocation, GVFF icons, 350×68 banners, right-aligned RAW Conversion UI, independent Still/Movie/RAW state machines, `IN_RAW_DEV_VA` gating, EN/ZH description switching, SD `/LUTS/*.cube` loader, and F-Log/color_en bypass isolation.
+- **19/19 Unicorn ARM32 tests** (`sd_fullisp_v14/tools/test_sd14.py`): menu relocation, GVFF icons, 350×68 banners, right-aligned RAW Conversion UI, independent Still/Movie/RAW state machines, `IN_RAW_DEV_VA` gating, EN/ZH description switching, SD `/LUTS/*.cube` loader (with full-path `._*`/`.ub~` dot-file filtering), Slot 3 PrFILE2 exFAT cross-sector directory scan & `01_..10_` short-name prefix ordering, and F-Log/color_en bypass isolation.
 - **Native X-M5 ARM64 replay** (`verify_fullisp.py` + `xm5_native.py`): compares color matrices, C/AB tables, and B2 tone curves against X-M5 v1.30.
 - **HYB2 payload CRC & SD loader checks**: validates `ffinit.bin` / `ffboot.bin` layout and ensures `IMG1` and stock parameter banks remain untouched.
 - *(If the legacy baseline `output/XE4_NN_RA_v201/FWUP0026.DAT` is absent, that optional comparison is skipped automatically.)*

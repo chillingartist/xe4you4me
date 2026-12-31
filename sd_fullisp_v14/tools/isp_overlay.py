@@ -399,8 +399,23 @@ def apply_r7_overlay(
     img5[sd.HWLUT_GET_COUNT_VA - B5 : sd.HWLUT_GET_COUNT_VA - B5 + 0x20] = get_count_code
     syms["hwlut_get_count"] = sd.HWLUT_GET_COUNT_VA
 
-    # 4. IMG5 hwlut_get_ptr (0x011bf554, 0x44 B) -> b hwlut_get_ptr_stub in IMG5 cave
+    # 4. IMG5 hwlut_get_ptr (0x011bf554, 0x44 B): inline fast path (IDs 0..3) + 44 B SD tail in IMG5 cave
+    ptr_store_va = sd.HWLUT_GET_PTR_VA + 0x2C
+    ptr_ret0_va = sd.HWLUT_GET_PTR_VA + 0x3C
     hwlut_get_ptr_va = stub5("hwlut_get_ptr_stub", f"""
+        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
+        ldr    ip, [ip]
+        cmp    ip, #10
+        movhi  ip, #10
+        add    ip, ip, #4
+        cmp    r1, ip
+        bhs    {ptr_ret0_va:#x}
+        sub    r1, r1, #4
+        mov    r3, #{SD_LUT_POOL_VA:#x}
+        b      {ptr_store_va:#x}
+    """)
+    syms["hwlut_get_ptr_stub"] = hwlut_get_ptr_va
+    ptr_patch = asm(f"""
         cmp    r0, #0
         beq    ret0
         cmp    r1, #2
@@ -411,16 +426,7 @@ def apply_r7_overlay(
         sublo  r1, r1, #2
         movwlo r3, #{SLOT_A_BASE & 0xFFFF}
         movtlo r3, #{SLOT_A_BASE >> 16}
-        blo    store
-        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
-        ldr    ip, [ip]
-        cmp    ip, #10
-        movhi  ip, #10
-        add    ip, ip, #4
-        cmp    r1, ip
-        bhs    ret0
-        sub    r1, r1, #4
-        mov    r3, #{SD_LUT_POOL_VA:#x}
+        bhs    {hwlut_get_ptr_va:#x}
       store:
         add    r3, r3, r1, lsl #15
         str    r3, [r0]
@@ -429,10 +435,74 @@ def apply_r7_overlay(
       ret0:
         mov    r0, #0
         bx     lr
-    """)
-    syms["hwlut_get_ptr_stub"] = hwlut_get_ptr_va
-    ptr_patch = pad_nop(asm(f"b {hwlut_get_ptr_va:#x}", sd.HWLUT_GET_PTR_VA), 0x44)
+    """, sd.HWLUT_GET_PTR_VA)
+    assert len(ptr_patch) == 0x44, len(ptr_patch)
     img5[sd.HWLUT_GET_PTR_VA - B5 : sd.HWLUT_GET_PTR_VA - B5 + 0x44] = ptr_patch
+
+    # 4b. Slot 3 PrFILE2 exFAT pure-RAM fixes (applied at boot by hyb2_verify_patch):
+    #     - Force 2-sector contiguous scratch buffer (use_scratch=1) on both read-only count=2 exFAT
+    #       directory readers (0x00e389d0 & 0x00e3af48) so entries straddling 512B cache-block
+    #       boundaries are never truncated/dropped.
+    #     - Preserve 3-char ASCII [0-9A-Za-z_-] prefix + '~' + 4 hex hash digits (e.g. 01_~7D62.ub~)
+    #       in 0x00e35c90 for >8-char stems so numbered 01_..10_ LUTs keep strict sort order on exFAT.
+    exfat_short_prefix_va = stub5("exfat_short_prefix_stub", f"""
+        mov     r3, #2
+        mov     ip, #6
+      esp_l:
+        ldrh    r0, [r7, ip]
+        cmp     r0, #'_'
+        cmpne   r0, #'-'
+        beq     esp_n
+        sub     r1, r0, #'0'
+        cmp     r1, #9
+        orrhi   r1, r0, #0x20
+        subhi   r1, r1, #'a'
+        cmphi   r1, #25
+        movhi   r3, #0
+      esp_n:
+        subs    ip, ip, #2
+        bne     esp_l
+        mov     r0, #0x7e
+        add     r1, sb, r3
+        strb    r0, [r1, #1]
+        add     r0, r1, #2
+        sub     r1, fp, #0x2e
+        add     r1, r1, r3
+        rsb     r2, r3, #6
+        bl      {r7.SLOT3_MEMCPY_VA:#x}
+        b       {r7.SLOT3_EXFAT_SHORT_RESUME_VA:#x}
+    """)
+    syms["exfat_short_prefix_stub"] = exfat_short_prefix_va
+
+    img3 = bytearray(patched[3])
+    s3_scan_off = r7.SLOT3_EXFAT_SCAN_SCRATCH_VA - r7.B3
+    assert bytes(img3[s3_scan_off : s3_scan_off + 4]) == asm(
+        "ldr r3, [fp, #-0x8c]", r7.SLOT3_EXFAT_SCAN_SCRATCH_VA
+    )
+    img3[s3_scan_off : s3_scan_off + 4] = asm("mov r3, #1", r7.SLOT3_EXFAT_SCAN_SCRATCH_VA)
+    syms["slot3_exfat_scan_scratch"] = r7.SLOT3_EXFAT_SCAN_SCRATCH_VA
+
+    s3_attr_off = r7.SLOT3_EXFAT_ATTR_SCRATCH_VA - r7.B3
+    assert bytes(img3[s3_attr_off : s3_attr_off + 4]) == asm(
+        "mov r3, #0", r7.SLOT3_EXFAT_ATTR_SCRATCH_VA
+    )
+    img3[s3_attr_off : s3_attr_off + 4] = asm("mov r3, #1", r7.SLOT3_EXFAT_ATTR_SCRATCH_VA)
+    syms["slot3_exfat_attr_scratch"] = r7.SLOT3_EXFAT_ATTR_SCRATCH_VA
+
+    s3_hash_off = r7.SLOT3_EXFAT_SHORT_HASH_VA - r7.B3
+    assert bytes(img3[s3_hash_off : s3_hash_off + 24]) == asm(f"""
+        mov     r2, #6
+        sub     r1, fp, #0x2e
+        add     r0, sb, #2
+        bl      {r7.SLOT3_MEMCPY_VA:#x}
+        mov     r3, #0x7e
+        strb    r3, [sb, #1]
+    """, r7.SLOT3_EXFAT_SHORT_HASH_VA)
+    img3[s3_hash_off : s3_hash_off + 4] = asm(
+        f"b {exfat_short_prefix_va:#x}", r7.SLOT3_EXFAT_SHORT_HASH_VA
+    )
+    syms["slot3_exfat_short_hash"] = r7.SLOT3_EXFAT_SHORT_HASH_VA
+    patched[3] = bytes(img3)
 
     # 5. IMG5 SEND_EVENT_VA (0x0114491c): event 0x31 -> Still (0x42d/0x42f) or Movie (0x430/0x433)
     set_event_va = stub5("set_event", f"""

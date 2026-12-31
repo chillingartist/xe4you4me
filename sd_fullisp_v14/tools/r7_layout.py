@@ -150,6 +150,8 @@ SD_LITERALS = {
     "desc_prefix": b"SD /LUTS/\0",
     "ext_list":    b"\x05.cube\0\x04.cub\0\x04.ub~\0\x04.c~b\0\x00",
     "kw_title":    b"TITLE\0",
+    "kw_desc":     b"DESCRIPTION\0",
+    "kw_desc2":    b"DESC\0",
     "kw_size":     b"LUT_3D_SIZE\0",
     "kw_dmin":     b"DOMAIN_MIN\0",
     "kw_dmax":     b"DOMAIN_MAX\0",
@@ -163,9 +165,11 @@ SD_KW_TABLE = (
     ("kw_dmin",   1, 0x1A, 0x02),
     ("kw_dmax",   2, 0x1C, 0x04),
     ("kw_irange", 3, 0x1E, 0x08),
-    ("kw_title",  4, 0x00, 0x00),
-    ("kw_1d_sz",  5, 0x00, 0x00),
-    ("kw_1d_ir",  5, 0x00, 0x00),
+    ("kw_title",  4, 0x00, 0x00),   # TITLE -> SCRATCH_TITLE (menu name)
+    ("kw_desc",   6, 0x00, 0x00),   # DESCRIPTION -> SCRATCH_DESC (menu description)
+    ("kw_desc2",  6, 0x00, 0x00),   # DESC alias
+    ("kw_1d_sz",  7, 0x00, 0x00),   # hid=7 rejected by loader
+    ("kw_1d_ir",  7, 0x00, 0x00),
 )
 
 

@@ -34,6 +34,7 @@ SCRATCH_TITLE      = SCRATCH_BASE + 0xD860  #     64 B: captured TITLE "..."    
 SCRATCH_STATE      = SCRATCH_BASE + 0xD8A0  #     64 B: parser state struct                [r4 + 0x000]
 SCRATCH_BHITS      = SCRATCH_BASE + 0xD900  #     64 B: B hits (u16 ob_shift, u16 wb)      [r4 + 0x060]
 SCRATCH_GHITS      = SCRATCH_BASE + 0xD940  #     64 B: G hits (u16 og_shift, u16 wg)      [r4 + 0x0A0]
+SCRATCH_DESC       = SCRATCH_BASE + 0xD980  #     64 B: captured DESCRIPTION "..."          [r4 + 0x0E0]
 
 MAX_CANDS   = 32
 CAND_STRIDE = 40
@@ -300,6 +301,7 @@ def _emit_asm(
         str     r1, [r3, #16]
         str     r1, [r3, #20]
         strb    r0, [r4, #-0x40]          @ SCRATCH_TITLE[0] = 0
+        strb    r0, [r4, #0xE0]           @ SCRATCH_DESC[0] = 0
 
     pc_line_loop:
         bl      read_line
@@ -319,9 +321,9 @@ def _emit_asm(
         cmp     r1, #9
         bls     pc_data_line
 
-        @ 7-entry keyword table dispatch (kw_tbl @ {sd_kw_tbl_va:#x}, 6 B/entry)
+        @ 9-entry keyword table dispatch (kw_tbl @ {sd_kw_tbl_va:#x}, 6 B/entry)
         add     r6, r11, #{sd_kw_tbl_va - sd_lit_va:#x}
-        mov     r7, #7
+        mov     r7, #9
     pc_kw_scan:
         ldrh    r1, [r6]
         add     r1, r11, r1
@@ -337,7 +339,7 @@ def _emit_asm(
 
     pc_kw_hit:
         ldrb    r8, [r6, #2]              @ hid
-        cmp     r8, #5
+        cmp     r8, #7
         bhs     pc_fail
         ldrb    r9, [r6, #3]              @ forbid_mask
         ldrb    r3, [r6, #4]              @ set_bit
@@ -346,8 +348,8 @@ def _emit_asm(
         bne     pc_fail
         orr     r2, r2, r3
         str     r2, [r4, #0x1C]
-        cmp     r8, #4
-        beq     pc_kw_title
+        tst     r8, #4
+        bne     pc_kw_title
         cmp     r8, #0
         beq     pc_kw_size
         cmp     r8, #3
@@ -370,6 +372,8 @@ def _emit_asm(
         addeq   r0, r0, #1
         movne   r6, #0
         sub     r7, r4, #0x40             @ SCRATCH_TITLE
+        cmp     r8, #6
+        addeq   r7, r4, #0xE0             @ SCRATCH_DESC
         mov     r8, #0
     pc_tc:
         ldrb    r3, [r0], #1
@@ -546,8 +550,17 @@ def _emit_asm(
 
         add     r3, r6, #{r7.MAX_TOTAL_CUSTOM + 2}
         add     r0, r7, r3, lsl #6
-        mov     r1, r5
+        add     r1, r4, #0xE0             @ SCRATCH_DESC
+        ldrb    r3, [r1]
+        cmp     r3, #0
+        bne     pc_desc_kw
+        mov     r1, r5                    @ no DESCRIPTION -> SD /LUTS/<name>
         bl      write_u16_desc
+        b       pc_desc_done
+    pc_desc_kw:
+        mov     r2, #0                    @ keep dots, max 28 UTF-16 units
+        bl      write_u16_stem
+    pc_desc_done:
 
         mov     r0, #1
         b       pc_epilogue

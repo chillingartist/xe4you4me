@@ -54,10 +54,12 @@ def _read_u16_str(uc: Uc, ptr: int) -> str:
     return raw.decode("utf-16le")
 
 
-def _make_cube(n: int, fn, domain_min=None, domain_max=None, irange=None, title=None, bom=False, crlf=False) -> bytes:
+def _make_cube(n: int, fn, domain_min=None, domain_max=None, irange=None, title=None, bom=False, crlf=False, description=None, desc_key="DESCRIPTION") -> bytes:
     lines = []
     if title:
         lines.append(f'TITLE "{title}"')
+    if description:
+        lines.append(f'{desc_key} "{description}"')
     lines.append("# r7 test cube")
     lines.append(f"LUT_3D_SIZE {n}")
     if domain_min is not None:
@@ -953,6 +955,20 @@ def verify_all_unicorn(
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
     uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
     assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == "SD /LUTS/06_zh.cube"
+
+    # 18c3: DESCRIPTION / DESC keywords become the menu description (UTF-8 -> UTF-16LE)
+    files_desc = [
+        ("06_zd.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b), title="理光GR正片", description="高对比浓郁，街拍人文直出")),
+        ("07_zd2.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b), title="Kodak Gold", description="Warm golden tones", desc_key="DESC")),
+    ]
+    uc.mem_write(SD_LOAD_STATE_VA, bytes(4))
+    assert _run_loader(files_desc, mounted=4) == (2, 2)
+    for off, want in [(2, "高对比浓郁，街拍人文直出"), (3, "Warm golden tones")]:
+        rid = r7.STR_DESC_BASE_RID + off
+        uc.reg_write(UC_ARM_REG_R0, rid); uc.reg_write(UC_ARM_REG_R1, 0)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
+        assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == want, want
 
     # 18d: 12 valid .cube files cap cleanly at 10 (IDs 4..13)
     files_12 = [(f"{i:02d}_lut.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b))) for i in range(12)]

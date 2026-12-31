@@ -49,6 +49,7 @@ def load_cube(path: Path) -> tuple[np.ndarray, dict]:
     text = raw.decode("utf-8-sig")
     fields: dict[str, list[float]] = {}
     title = ""
+    description = ""
     table: list[tuple[float, float, float]] = []
     n = None
     for line_no, line in enumerate(text.splitlines(), 1):
@@ -57,10 +58,14 @@ def load_cube(path: Path) -> tuple[np.ndarray, dict]:
             continue
         parts = body.split()
         key = parts[0].upper()
-        if key == "TITLE":
-            title = body[5:].strip()
-            if len(title) >= 2 and title[0] == '"' and title[-1] == '"':
-                title = title[1:-1]
+        if key in ("TITLE", "DESCRIPTION", "DESC"):
+            val = body[len(parts[0]):].strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1]
+            if key == "TITLE":
+                title = val
+            else:
+                description = val
             continue
         if key in ("LUT_1D_SIZE", "LUT_1D_INPUT_RANGE"):
             raise CubeError(f"{path}:{line_no}: 1D shaper is not supported by the camera loader")
@@ -119,6 +124,7 @@ def load_cube(path: Path) -> tuple[np.ndarray, dict]:
     cube = np.asarray(table, dtype=np.float64).reshape(n, n, n, 3)  # [b,g,r,c]
     meta = {
         "title": title,
+        "description": description,
         "size": n,
         "domain_min": list(lo),
         "domain_max": list(hi),
@@ -251,8 +257,10 @@ def fit16(cube: np.ndarray, meta: dict, kkt: np.ndarray | None = None) -> np.nda
     return _quantize12(_solve_fit(cube, meta, kkt))
 
 
-def cube_to_text(cube: np.ndarray, title: str, source_comment: str = "") -> str:
+def cube_to_text(cube: np.ndarray, title: str, source_comment: str = "", description: str = "") -> str:
     lines = [f'TITLE "{title}"']
+    if description:
+        lines.append(f'DESCRIPTION "{description}"')
     if source_comment:
         lines.append(f"# {source_comment}")
     lines.append("# X-E4 HYB2 16^3 hardware fit: constrained least squares, 12-bit levels")
@@ -400,11 +408,16 @@ def build_from_manifest(manifest_path: Path, out_dir: Path, report_path: Path | 
         title = e["title"]
         if len(title) > 28:
             raise CubeError(f"slot {idx}: TITLE has {len(title)} chars; loader limit is 28")
+        description = str(e.get("description", "")).strip()
+        desc_errs = _check_display_text("DESCRIPTION", description, required=True)
+        if desc_errs:
+            raise CubeError(f"slot {idx}: " + "; ".join(desc_errs))
         out_name = e["file"]
         text = cube_to_text(
             fit,
             title,
             f"Source: {e.get('source_id', src_path.name)} ({e.get('source_license', 'unknown license')})",
+            description,
         )
         out_path = out_dir / out_name
         out_path.write_text(text, encoding="utf-8", newline="\n")
@@ -417,6 +430,7 @@ def build_from_manifest(manifest_path: Path, out_dir: Path, report_path: Path | 
             "slot": idx,
             "file": out_name,
             "title": title,
+            "description": description,
             "source": str(e["source"]),
             "source_type": e.get("source_type", "cube"),
             "source_license": e.get("source_license", ""),
@@ -432,7 +446,7 @@ def build_from_manifest(manifest_path: Path, out_dir: Path, report_path: Path | 
         }
         report["entries"].append(entry_rep)
         print(
-            f"[{idx:2d}] {out_name:24s} {title:<14s} size {n}^3 -> 16^3  "
+            f"[{idx:2d}] {out_name:24s} {title:<14s} {description}  size {n}^3 -> 16^3  "
             f"DE00 {m_naive['de00_mean']:.4f} -> {m_fit['de00_mean']:.4f} "
             f"({entry_rep['de00_improvement_pct']:+.1f}%)  "
             f"MAE8 {m_naive['rgb_mae8']:.3f} -> {m_fit['rgb_mae8']:.3f}"
@@ -457,6 +471,33 @@ NAME_RE = re.compile(r"^(0[1-9]|10)_[A-Za-z0-9]+\.cube$")
 MIN_NAME = 16
 MAX_NAME = 30
 MAX_TITLE_UNITS = 28
+MAX_DESC_UNITS = 28
+MAX_TEXT_BYTES = 60
+# Menu renders description at max width 400 px; estimate 24 px/CJK, 12 px/ASCII.
+DESC_MAX_PIXELS = 360
+
+
+def _text_pixels(text: str) -> int:
+    return sum(24 if ord(ch) >= 0x2E80 else 12 for ch in text)
+
+
+def _check_display_text(label: str, text: str, *, required: bool = False) -> list[str]:
+    errs: list[str] = []
+    if not text:
+        if required:
+            errs.append(f"{label} is empty")
+        return errs
+    if any(ch in text for ch in '\r\n"'):
+        errs.append(f"{label} contains quote/newline")
+    if len(text) > MAX_DESC_UNITS:
+        errs.append(f"{label} has {len(text)} UTF-16 units; max {MAX_DESC_UNITS}")
+    if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
+        errs.append(f"{label} UTF-8 exceeds {MAX_TEXT_BYTES} bytes (loader capture buffer is 64 B)")
+    if any(ord(ch) > 0xFFFF for ch in text):
+        errs.append(f"{label} contains non-BMP characters")
+    if _text_pixels(text) > DESC_MAX_PIXELS:
+        errs.append(f"{label} estimated width {_text_pixels(text)} px exceeds {DESC_MAX_PIXELS} px")
+    return errs
 
 
 def check_cube_file(path: Path) -> list[str]:
@@ -488,6 +529,8 @@ def check_cube_file(path: Path) -> list[str]:
     # loader supports UTF-8 BMP only (1-3 byte sequences)
     if any(ord(ch) > 0xFFFF for ch in title):
         errs.append(f"{path.name}: TITLE contains non-BMP characters")
+    for e in _check_display_text("DESCRIPTION", meta["description"]):
+        errs.append(f"{path.name}: {e}")
     name = path.name
     if not name.isascii():
         errs.append(f"{name}: filename must be ASCII")
@@ -524,10 +567,13 @@ def validate_lut_dir(lut_dir: Path) -> dict:
         errors.extend(errs)
         if not errs:
             cube, meta = load_cube(p)
+            if not meta["description"]:
+                warnings.append(f"{p.name}: no DESCRIPTION (menu shows SD /LUTS/ path)")
             files.append(
                 {
                     "name": p.name,
                     "title": meta["title"],
+                    "description": meta["description"],
                     "size": meta["size"],
                     "bytes": meta["bytes"],
                     "sha256": meta["file_sha256"],
@@ -581,7 +627,8 @@ def _main(argv: list[str]) -> int:
 
     chk = validate_lut_dir(Path(args.dir))
     for i, f in enumerate(chk["files"], 1):
-        print(f"  L{i:<2d} {f['name']:24s} {f['title']} ({f['size']}^3, {f['bytes']} B)")
+        desc = f.get("description") or "(no DESCRIPTION)"
+        print(f"  L{i:<2d} {f['name']:24s} {f['title']}  —  {desc}  ({f['size']}^3, {f['bytes']} B)")
     for w in chk["warnings"]:
         print(f"[WARN] {w}")
     for e in chk["errors"]:

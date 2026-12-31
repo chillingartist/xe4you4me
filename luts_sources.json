@@ -9,7 +9,8 @@
       "source_type": "lutstudio65",
       "source": "../lut-studio/public/luts65/ricoh-positive.bin.gz",
       "source_id": "lut-studio / ricoh-positive",
-      "source_license": "LicenseRef-MITNC-1.0"
+      "source_license": "LicenseRef-MITNC-1.0",
+      "description": "高对比浓郁，街拍人文直出"
     },
     {
       "slot": 2,
@@ -18,7 +19,8 @@
       "source_type": "lutstudio65",
       "source": "../lut-studio/public/luts65/ricoh-negative.bin.gz",
       "source_id": "lut-studio / ricoh-negative",
-      "source_license": "LicenseRef-MITNC-1.0"
+      "source_license": "LicenseRef-MITNC-1.0",
+      "description": "低饱和柔和，复古街拍色调"
     },
     {
       "slot": 3,
@@ -27,7 +29,8 @@
       "source_type": "lutstudio65",
       "source": "../lut-studio/public/luts65/leica-modern.bin.gz",
       "source_id": "lut-studio / leica-modern",
-      "source_license": "LicenseRef-MITNC-1.0"
+      "source_license": "LicenseRef-MITNC-1.0",
+      "description": "浓郁色彩与鲜明对比，人文感"
     },
     {
       "slot": 4,
@@ -36,7 +39,8 @@
       "source_type": "lutstudio65",
       "source": "../lut-studio/public/luts65/hasselblad-portrait.bin.gz",
       "source_id": "lut-studio / hasselblad-portrait",
-      "source_license": "LicenseRef-MITNC-1.0"
+      "source_license": "LicenseRef-MITNC-1.0",
+      "description": "自然肤色与柔和层次，人像专用"
     },
     {
       "slot": 5,
@@ -45,7 +49,8 @@
       "source_type": "lutstudio65",
       "source": "../lut-studio/public/luts65/cinema-teal.bin.gz",
       "source_id": "lut-studio / cinema-teal",
-      "source_license": "LicenseRef-MITNC-1.0"
+      "source_license": "LicenseRef-MITNC-1.0",
+      "description": "青橙分离，电影感冷调画面"
     },
     {
       "slot": 6,
@@ -54,7 +59,8 @@
       "source_type": "cube",
       "source": "../grmod-origin-luts/lut/kodachrome-64-v1.cube",
       "source_id": "grmod-origin-luts / kodachrome-64-v1",
-      "source_license": "CC-BY-SA-4.0"
+      "source_license": "CC-BY-SA-4.0",
+      "description": "高饱和暖调，经典反转片色彩"
     },
     {
       "slot": 7,
@@ -63,7 +69,8 @@
       "source_type": "cube",
       "source": "../grmod-origin-luts/lut/portra-400-endura-v1.cube",
       "source_id": "grmod-origin-luts / portra-400-endura-v1",
-      "source_license": "CC-BY-SA-4.0"
+      "source_license": "CC-BY-SA-4.0",
+      "description": "柔和肤色与细腻颗粒，负片质感"
     },
     {
       "slot": 8,
@@ -72,7 +79,8 @@
       "source_type": "cube",
       "source": "../grmod-origin-luts/lut/pro-400h-crystal-v1.cube",
       "source_id": "grmod-origin-luts / pro-400h-crystal-v1",
-      "source_license": "CC-BY-SA-4.0"
+      "source_license": "CC-BY-SA-4.0",
+      "description": "清新通透，日系人像与街景"
     },
     {
       "slot": 9,
@@ -81,7 +89,8 @@
       "source_type": "cube",
       "source": "../grmod-origin-luts/lut/gold-200-premier-v1.cube",
       "source_id": "grmod-origin-luts / gold-200-premier-v1",
-      "source_license": "CC-BY-SA-4.0"
+      "source_license": "CC-BY-SA-4.0",
+      "description": "暖调金黄，阳光街头怀旧感"
     },
     {
       "slot": 10,
@@ -90,7 +99,8 @@
       "source_type": "cube",
       "source": "../grmod-origin-luts/lut/vision3-500t-supra-v1.cube",
       "source_id": "grmod-origin-luts / vision3-500t-supra-v1",
-      "source_license": "CC-BY-SA-4.0"
+      "source_license": "CC-BY-SA-4.0",
+      "description": "钨丝灯电影卷，夜景氛围浓郁"
     }
   ]
 }

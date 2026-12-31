@@ -15,7 +15,7 @@ def decode(raw,label):
         parts=line.partition('#')[0].split()
         if not parts: continue
         key=parts[0].upper()
-        if key=='TITLE': continue
+        if key in ('TITLE','DESCRIPTION','DESC'): continue
         at=f'{label} line {line_no}'
         if key in ('LUT_1D_SIZE','LUT_1D_INPUT_RANGE'):
             raise ValueError(at+' requires a pure 3D LUT, no 1D shaper')

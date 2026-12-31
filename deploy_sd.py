@@ -99,7 +99,8 @@ def print_summary() -> None:
     if chk["files"]:
         print(f"LUTS dir     : {LUTS_DIR} ({len(chk['files'])}/10 slots)")
         for i, f in enumerate(chk["files"], 1):
-            print(f"  L{i:<2d} {f['name']:24s} {f['title']}  ({f['size']}^3, {f['bytes']} B)")
+            desc = f.get("description") or "(no DESCRIPTION)"
+            print(f"  L{i:<2d} {f['name']:24s} {f['title']}  —  {desc}  ({f['size']}^3, {f['bytes']} B)")
     for w in chk["warnings"]:
         print(f"[WARN] {w}")
 

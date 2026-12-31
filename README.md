@@ -9,6 +9,7 @@ English | [简体中文](README_ZH.md)
 > - Uses the **Zero-Flash SD Fast-Boot (`HYB2`)** architecture: internal NOR flash remains **100% stock X-E4 v2.01** with **zero NOR writes**. Powering on normally or removing the SD card immediately boots stock firmware.
 > - Experimental firmware modification carries inherent risks. Use at your own risk.
 > - **Important before powering off**: Switch the image aspect ratio back to a stock default ratio (e.g. `3:2` / `16:9` / `1:1`) **before** powering off to return to stock firmware. Leaving the camera on an added ratio (`4:3` / `5:4` / `65:24 (XPan)`) may cause stock firmware to freeze on the next normal boot. If that happens, hold the SD-boot combo to boot back into the SD system, switch back to a stock aspect ratio, and power off normally.
+> - **Film simulation persists too**: If you power off while an added film simulation (`NOSTALGIC Neg.` / `REALA ACE` / `L1`–`L10`) is selected and boot stock firmware next, stock does not recognise the extended setting value and shows `PRO Neg. Std` (`NS`). This is stock's fallback mapping for an out-of-range value, not firmware corruption; photos and `.RAF` files are unaffected. Switch back to a stock film simulation (e.g. `PROVIA`) before powering off to avoid it. JPEG/RAF EXIF `FilmMode` is likewise recorded as `0x500` (`PRO Neg. Std`).
 
 *(Note: GitHub does not allow `&` in repository URLs, so the repository slug is `xe4you4me` while the project title is **xe4you&4me**.)*
 
@@ -23,6 +24,7 @@ English | [简体中文](README_ZH.md)
 | **Native UI, Banners & EN/ZH Descriptions** | Custom GVFF canister icons, 350×68 colored film-box banners (Direct Menu), and automatic **official X-M5 EN / ZH-CN** description switching based on camera language. |
 | **Dynamic SD `/LUTS/*.cube` Loader** | Dynamically loads up to **10 `.cube` 3D LUTs** from `/LUTS/` on the SD card (any `LUT_3D_SIZE` 2–65; deploy tooling pre-fits to the 16³ hardware table). Live View, Still, Movie & Playback supported; **`.RAF` RAW files stay unmodified**. |
 | **Chinese LUT Titles + TITLE Priority** | Loader embeds a UTF-8→UTF-16LE decoder so `TITLE` can be Chinese (≤28 chars); any non-empty `TITLE` is always preferred (no exFAT `~` short-name dependency), falling back to the filename stem. |
+| **Chinese LUT Title + Description** | `.cube` files can carry both `TITLE` (menu name line) and `DESCRIPTION` (menu description line), both UTF-8 Chinese (≤28 chars / ≤60 bytes); only without `DESCRIPTION` does it fall back to `SD /LUTS/<filename>`. |
 | **Optimal 16³ Fitting / SD Deploy Tooling** | `tools/xe4_lut16.py` fits 33³/65³ source LUTs to the X-E4 16³ 12-bit hardware table with anchored constrained least squares (clearly lower error than naive trilinear sampling); `deploy_sd.py` validates, cleans and deploys firmware + LUTS in one step. |
 | **XPan Aspect Ratios** | Adds `L 4:3`, `L 5:4`, and `L 65:24` (XPan) aspect ratios with live-view crop, resolution labels, 9 GVFF vector icons, and AF-C tracking bbox fix. |
 | **Still + Movie + Playback RAW Conv** | Full support across Still, Movie (`0x0430`), and Playback **`RAW Conversion` (`0x067d`)** with right-aligned GVFF icon UI, cross-conversion between `L1`–`L10`, and clean Still/Movie/RAW slot isolation. |
@@ -30,7 +32,7 @@ English | [简体中文](README_ZH.md)
 ### Verification Status
 - **`r13` core features** (SD Fast-Boot, XPan, `NN`/`RA` 3-layer ISP, colored banners, dynamic `/LUTS/*.cube`, Movie & RAW Conversion cross-conversion, clean `.RAF` RAW): **hardware-verified on X-E4**.
 - **`r14` EN/ZH language description switcher** (via `LANG_ID_VA = 0x01A6_D634`): **offline Unicorn-verified**, pending real-camera language-switch confirmation.
-- **Local `r15` workspace changes** (UTF-8 Chinese `TITLE`, always-prefer-`TITLE`, optimally fitted 16³ LUTs, `deploy_sd.py`): **offline Unicorn-verified only**, pending real-camera verification; checklist in [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md).
+- **Local `r15` workspace changes** (UTF-8 Chinese `TITLE`, always-prefer-`TITLE`, `DESCRIPTION` line, optimally fitted 16³ LUTs, `deploy_sd.py`): **offline Unicorn-verified only**, pending real-camera verification; checklist in [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md).
 
 ---
 
@@ -67,15 +69,15 @@ Generated outputs:
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
 Current output hashes:
-- `ffinit.bin`: `43,584 B`, SHA-256 `51a03c2f49707a626161d431d5ecba87ef731ba346aa4d40dc58f1b0a72264ae`
-- `ffboot.bin`: `494,148 B`, SHA-256 `240c798c24aeb58f71b5114a7a898b4629bf064b5cf87245df6d593fcedf98cd`
+- `ffinit.bin`: `43,584 B`, SHA-256 `d51736620d49daa3a551c2572f8aa6602f9c0ff464fa9ef6bcd0569cc243eee6`
+- `ffboot.bin`: `494,176 B`, SHA-256 `adb3d2529d267c32048d037c96c50694d51fb13a52adf63f4cd78db237408fa5`
 
 ### 4. Prepare `/LUTS` and Deploy to the SD Card
 ```bash
 # Re-fit the 10 LUTs to 16^3 from luts_sources.json (needs sibling lut-studio / grmod-origin-luts repos)
 python -B deploy_sd.py --rebuild
 
-# Validate firmware + LUTS (naming, lengths, 16^3, TITLE encoding/limit, <=10 slots)
+# Validate firmware + LUTS (naming, lengths, 16^3, TITLE/DESCRIPTION encoding & limits, <=10 slots)
 python -B deploy_sd.py --check
 
 # Deploy straight to a mounted SD card (recreates LUTS, strips macOS metadata, optional eject)
@@ -83,7 +85,7 @@ python -B deploy_sd.py --sd /Volumes/XE4 --eject
 ```
 - `deploy_sd.py` deletes and recreates `LUTS/` (no exFAT directory tombstones / cross-sector offsets), copies `ffinit.bin`/`ffboot.bin`, strips extended attributes and verifies SHA-256 per file.
 - `./clean_xe4_sd.sh [/Volumes/XE4] [--eject]` is the in-place alternative: it keeps the LUTs already on the card, strips macOS metadata and rebuilds `LUTS/` contiguously (no dependency on `output/`).
-- Filename rule: `(01..10)_<ident>.cube`, total 16–30 ASCII chars (4 exFAT directory entries = 128 B alignment); `TITLE` is UTF-8, ≤28 chars and ≤60 bytes.
+- Filename rule: `(01..10)_<ident>.cube`, total 16–30 ASCII chars (4 exFAT directory entries = 128 B alignment); `TITLE`/`DESCRIPTION` are UTF-8, ≤28 chars and ≤60 bytes (description also ≤360 px estimated width); without `DESCRIPTION` the menu shows `SD /LUTS/<filename>`.
 - Fitting metrics are written to `output/.../luts_report.json` (naive sampling vs optimal fit ΔE00 / RGB error per LUT).
 
 ---
@@ -96,7 +98,7 @@ python -B deploy_sd.py --sd /Volumes/XE4 --eject
    - `ffboot.bin`
 3. `/LUTS` directory (up to 10 `.cube` files):
    - Recommended: `python -B deploy_sd.py --sd /Volumes/XE4 --eject` writes firmware + LUTS in one go.
-   - Menu names prefer `TITLE` (UTF-8 Chinese supported, ≤28 chars), falling back to the filename stem.
+   - Menu name prefers `TITLE` (UTF-8 Chinese supported, ≤28 chars), falling back to the filename stem; description line reads `DESCRIPTION` (alias `DESC`), falling back to `SD /LUTS/<filename>`.
    - The runtime accepts sizes 2–65 but streams-resamples to 16³ (65³ is slow on A7); pre-fit to 16³ with `deploy_sd.py --rebuild`.
    - Each file registers as an independent Film Simulation slot (`L1`–`L10`).
 4. **Boot**: With the SD card inserted, hold **Front Command Dial (press) + Top `Fn` button** while powering on the camera.
@@ -107,7 +109,7 @@ python -B deploy_sd.py --sd /Volumes/XE4 --eject
 ## Offline Verification
 
 `build.py` runs the full offline verification suite automatically:
-- **19/19 Unicorn ARM32 tests** (`sd_fullisp_v14/tools/test_sd14.py`): menu relocation, GVFF icons, 350×68 banners, right-aligned RAW Conversion UI, independent Still/Movie/RAW state machines, `IN_RAW_DEV_VA` gating, EN/ZH description switching, SD `/LUTS/*.cube` loader (full-path `._*`/`.ub~` filtering, UTF-8 Chinese `TITLE` decode, always-prefer-`TITLE`), Slot 3 PrFILE2 exFAT cross-sector directory scan & `01_..10_` short-name prefix ordering, and F-Log/color_en bypass isolation.
+- **19/19 Unicorn ARM32 tests** (`sd_fullisp_v14/tools/test_sd14.py`): menu relocation, GVFF icons, 350×68 banners, right-aligned RAW Conversion UI, independent Still/Movie/RAW state machines, `IN_RAW_DEV_VA` gating, EN/ZH description switching, SD `/LUTS/*.cube` loader (full-path `._*`/`.ub~` filtering, UTF-8 Chinese `TITLE`/`DESCRIPTION` decode, always-prefer-`TITLE`, `DESCRIPTION` line), Slot 3 PrFILE2 exFAT cross-sector directory scan & `01_..10_` short-name prefix ordering, and F-Log/color_en bypass isolation.
 - **Native X-M5 ARM64 replay** (`verify_fullisp.py` + `xm5_native.py`): compares color matrices, C/AB tables, and B2 tone curves against X-M5 v1.30.
 - **HYB2 payload CRC & SD loader checks**: validates `ffinit.bin` / `ffboot.bin` layout and ensures `IMG1` and stock parameter banks remain untouched.
 - *(If the legacy baseline `output/XE4_NN_RA_v201/FWUP0026.DAT` is absent, that optional comparison is skipped automatically.)*
@@ -121,7 +123,7 @@ xe4you4me/
 ├── build.py                     # One-command build & input check entrypoint
 ├── deploy_sd.py                 # Validate / rebuild LUTs / deploy to SD card
 ├── clean_xe4_sd.sh              # In-place SD cleanup / LUTS rebuild (keeps card's own LUTs)
-├── luts_sources.json            # 10-slot LUT sources & Chinese TITLE manifest
+├── luts_sources.json            # 10-slot LUT sources & Chinese TITLE/DESCRIPTION manifest
 ├── docs/HARDWARE_VERIFICATION.md # Real-camera verification checklist (P0)
 ├── requirements.txt             # Python dependencies
 ├── LICENSE                      # The Unlicense (public domain, no attribution required)

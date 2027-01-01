@@ -39,6 +39,10 @@ from isp_overlay import (
     LAST_LV_SLOT_VA,
     SD_LOAD_STATE_VA,
     SD_LUT_POOL_VA,
+    SEL_CUR_LIB_VA,
+    SEL_REC_BASE_VA,
+    SEL_SHADOW_MAGIC,
+    SEL_SHADOW_OFF,
     SLOT_A_BASE,
     asm,
     hyb2,
@@ -106,6 +110,11 @@ def verify_all_unicorn(
     uc.mem_write(r7.LANG_ID_VA, bytes([r7.LANG_ID_ZH_CN]))
     uc.mem_map(0x01A7_0000, 0x0000_1000)  # MODE_FLAG_VA
     uc.mem_map(0x01AE_E000, 0x0000_1000)  # PLAYBACK_STATE_VA (0x01aeea58)
+    uc.mem_map(0x01A4_E000, 0x0000_3000)  # C1..C7 library record blocks (0x01A4E368 + slot*0x400)
+    uc.mem_map(0x01A4_6000, 0x0000_8000)  # base image-setting block 0x01A4678C..0x01A4E000 (Test 17c)
+    uc.mem_map(0x01AF_3000, 0x0000_1000)  # custom-setting manager (cur lib at 0x01AF3DA1)
+    uc.mem_map(0x01AF_4000, 0x0001_2000)  # settings flash-image shadow 0x01AF9C00..0x01B06000 (Test 17c)
+    uc.mem_map(0x019C_7000, 0x0000_1000)  # last-sealed header copy 0x019C7E6C (Test 17c)
     uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))  # Still mode
     uc.mem_map(0x01B1_0000, 0x0000_5000)  # RAW_DEV_STATE_VA (0x01b1394c)
     uc.mem_map(B1, (len(origs[1]) + 4095) & ~4095); uc.mem_write(B1, origs[1])
@@ -379,7 +388,7 @@ def verify_all_unicorn(
         assert uc.reg_read(UC_ARM_REG_PC) == exp_pc, (r6_v, r7_v, hex(uc.reg_read(UC_ARM_REG_PC)), hex(exp_pc))
 
     # 6b. Test ALL 3 Direct Menu 350x68 colored film-box banner renderers (cl0, cl3, cl5)
-    uc.mem_map(0x01AF_4000, 0x0000_2000)
+    #     (0x01AF_4000 is already mapped above for Test 17c)
     b_state = {"calls": [], "mock_key": 0}
 
     def _banner_hook(uc_i, addr, size, _ud):
@@ -866,6 +875,150 @@ def verify_all_unicorn(
         assert struct.unpack("<I", uc.mem_read(IN_RAW_DEV_VA, 4))[0] == 1
     uc.mem_write(IN_RAW_DEV_VA, bytes(4))
     print("  [PASS] Test 17: Playback RAW Conv 0x067d independent via IN_RAW_DEV_VA (enter/set/LV-clear/event-clear/producer)")
+
+    # Test 17b: C1..C7 custom-setting libraries carry the custom LUT slot selection.
+    #   Stock 0x0113D9B4 copies all per-library fields (src_lib=r0, dst_lib=r1: 0..6 = C1..C7, 7 = live);
+    #   our hook shadows (still, movie, raw, 0xA5) in the unused tail (+0x3E0) of each 0x400-byte record block.
+    rec_sync = syms["rec_sync"]
+    saved_body = bytes(uc.mem_read(0x0113D9B8, 4))
+
+    def _call_rec(src: int, dst: int, sub: int = 0, mode: int = 0x5A) -> None:
+        uc.reg_write(UC_ARM_REG_R0, src); uc.reg_write(UC_ARM_REG_R1, dst)
+        uc.reg_write(UC_ARM_REG_R2, sub); uc.reg_write(UC_ARM_REG_R3, mode)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(0x0113D9B4, RET, count=2000)
+
+    # Stop execution right after our hook's jump-back prologue (original body +4 -> bx lr)
+    uc.mem_write(0x0113D9B8, bytes.fromhex("1eff2fe1"))
+    uc.mem_write(r7.CTRL_BASE_VA + 12, struct.pack("<I", 10))  # CUSTOM_LUT_COUNT=10
+    # 1) Apply library slot 2 (C3) to live -> ACTIVE_* restored from its shadow
+    rec2 = SEL_REC_BASE_VA + 2 * 0x400
+    uc.mem_write(rec2 + SEL_SHADOW_OFF, bytes([3, 0, 5, SEL_SHADOW_MAGIC]))
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
+    _call_rec(2, 7)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (3, 0, 5)
+    # 2) Save live -> library slot 5 (C6): shadow stores current ACTIVE_* + marker
+    rec5 = SEL_REC_BASE_VA + 5 * 0x400
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 1, 4, 0))
+    _call_rec(7, 5)
+    assert bytes(uc.mem_read(rec5 + SEL_SHADOW_OFF, 4)) == bytes([1, 4, 0, SEL_SHADOW_MAGIC])
+    # 3) Library-to-library copy (2 -> 4) carries the shadow
+    rec4 = SEL_REC_BASE_VA + 4 * 0x400
+    _call_rec(2, 4)
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([3, 0, 5, SEL_SHADOW_MAGIC])
+    # 4) Apply a library without shadow marker -> ACTIVE_* cleared (stock film sim)
+    rec3 = SEL_REC_BASE_VA + 3 * 0x400
+    uc.mem_write(rec3 + SEL_SHADOW_OFF, bytes([9, 9, 9, 0x00]))
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 6, 6, 6))
+    _call_rec(3, 7)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (0, 0, 0)
+    # 5) Self copy (4 -> 4) and out-of-range library ids leave shadow/ACTIVE untouched
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 2, 2, 2))
+    uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([7, 7, 7, SEL_SHADOW_MAGIC]))
+    _call_rec(4, 4); _call_rec(8, 4); _call_rec(4, 8)
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([7, 7, 7, SEL_SHADOW_MAGIC])
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (2, 2, 2)
+    # 6) Event 0x31 with a custom LUT key mirrors the new slots into the active library (cur < 7)
+    rec1 = SEL_REC_BASE_VA + 1 * 0x400
+    uc.mem_write(rec1 + SEL_SHADOW_OFF, bytes(4))
+    uc.mem_write(SEL_CUR_LIB_VA, b"\x01")                 # cur = C2
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 1, 2, 3))
+    uc.reg_write(UC_ARM_REG_R0, 0x31); uc.reg_write(UC_ARM_REG_R1, 0x042D); uc.reg_write(UC_ARM_REG_R2, 28)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(sd.SEND_EVENT_VA, sd.SEND_EVENT_VA + 4, count=2000)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (4, 2, 3)
+    assert uc.reg_read(UC_ARM_REG_R2) == 12
+    assert bytes(uc.mem_read(rec1 + SEL_SHADOW_OFF, 4)) == bytes([4, 2, 3, SEL_SHADOW_MAGIC])
+    # 7) cur == 7 (BASE/live) does not touch any library record block
+    uc.mem_write(rec0 := SEL_REC_BASE_VA, b"\x00" * 4)
+    rec0_shadow = bytes(uc.mem_read(rec0 + SEL_SHADOW_OFF, 4))
+    uc.mem_write(SEL_CUR_LIB_VA, b"\x07")
+    uc.reg_write(UC_ARM_REG_R0, 0x31); uc.reg_write(UC_ARM_REG_R1, 0x0430); uc.reg_write(UC_ARM_REG_R2, 27)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(sd.SEND_EVENT_VA, sd.SEND_EVENT_VA + 4, count=2000)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (4, 3, 3)
+    assert bytes(uc.mem_read(rec0 + SEL_SHADOW_OFF, 4)) == rec0_shadow
+    # 8) Applying the saved library 5 (C6) restores the slots stored by step 2
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 1, 0))
+    _call_rec(5, 7)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 4, 0)
+    assert syms["hook_rec_sync"] == 0x0113D9B4
+    uc.mem_write(0x0113D9B8, saved_body)
+    print("  [PASS] Test 17b: C1..C7 library shadow sync (apply/save/copy/clear/self/event/cur=7)")
+
+    # Test 17c: Aspect-ratio persistence guard (0x01278410 hook) — the settings flash-image shadow
+    #   can never carry our non-stock aspect codes (0=4:3, 4=65:24, 5=5:4): base block byte 0x2C0
+    #   (0x1AF9C08+0x2C0, == runtime 0x1A4678C+0x2C8), the seven 0x400 C1..C7 record bytes +0x5F and
+    #   the 0x015FDD30 default record templates are clamped to 2 (16:9) when 0x01278410 seals the
+    #   shadow.  Stock values 1/2/3 and neighbouring bytes stay untouched.
+    assert syms["hook_shape_guard"] == 0x01278410 and syms["shape_guard"] > 0
+    assert syms["hook_shape_guard_b"] == 0x0127B62C
+    assert syms["shape_guard_b"] == syms["shape_guard"] + 12
+    MIRROR_BASE = 0x01AF_9C00
+    m_shape = MIRROR_BASE + 8 + 0x2C0        # 0x1AF9EC8 == 0x1A4678C + 0x2C8 (base/shape byte)
+    m_rec = MIRROR_BASE + 0x7BDC + 0x5F      # 0x1B0183B (record slot 0 shape byte)
+    t_rec = 0x015F_DD30 + 0x5F               # default record templates (copied by 0x0127B6FC)
+    uc.mem_write(MIRROR_BASE, b"\x11" * 7)                       # 8-byte header seed bytes 0..6
+    chk1 = (-0x11 * 7) & 0xFF
+    uc.mem_write(0x019C7E6C, b"\x11" * 7 + bytes([chk1]))        # last-sealed header copy (same, incl CRC)
+    uc.mem_write(MIRROR_BASE + 8, bytes([0x33, 0x11, 0x22, 0x44, 0x55, 0x66, 0x77, 0x88]))
+    uc.mem_write(m_shape - 1, bytes([0x77]))
+    uc.mem_write(m_shape, bytes([4]))                            # 65:24 -> 2
+    uc.mem_write(m_shape + 1, bytes([0x88]))
+    base_rec_vals = [5, 0, 1, 2, 3, 4, 5]
+    for s, v in enumerate(base_rec_vals):
+        uc.mem_write(m_rec - 1 + s * 0x400, bytes([0x66]))
+        uc.mem_write(m_rec + s * 0x400, bytes([v]))
+        uc.mem_write(m_rec + 1 + s * 0x400, bytes([0x99]))
+        uc.mem_write(t_rec + s * 0x400, bytes([v]))
+    # Pass 1: header unchanged -> guard sanitizes, header checksum recomputed, clean return
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.reg_write(UC_ARM_REG_R4, 0xDEADBEEF); uc.reg_write(UC_ARM_REG_R5, 0xCAFEBABE)
+    uc.emu_start(0x01278410, RET, count=5000)
+    assert uc.reg_read(UC_ARM_REG_PC) == RET
+    assert uc.reg_read(UC_ARM_REG_SP) == SP
+    assert uc.reg_read(UC_ARM_REG_R4) == 0xDEADBEEF and uc.reg_read(UC_ARM_REG_R5) == 0xCAFEBABE
+    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
+    assert bytes(uc.mem_read(m_shape - 1, 1)) == b"\x77" and bytes(uc.mem_read(m_shape + 1, 1)) == b"\x88"
+    fixed = [2, 2, 1, 2, 3, 2, 2]
+    for s, v in enumerate(fixed):
+        assert bytes(uc.mem_read(m_rec + s * 0x400, 1)) == bytes([v]), s
+        assert bytes(uc.mem_read(m_rec - 1 + s * 0x400, 1)) == b"\x66"
+        assert bytes(uc.mem_read(m_rec + 1 + s * 0x400, 1)) == b"\x99"
+        assert bytes(uc.mem_read(t_rec + s * 0x400, 1)) == bytes([v]), ("tpl", s)
+    # header checksum byte (shadow+7) == -(sum of header bytes 0..6) & 0xFF; block payload intact
+    seed = bytes(uc.mem_read(MIRROR_BASE, 7))
+    assert bytes(uc.mem_read(MIRROR_BASE + 7, 1)) == bytes([(-sum(seed)) & 0xFF])
+    assert bytes(uc.mem_read(MIRROR_BASE + 8, 8)) == bytes([0x33, 0x11, 0x22, 0x44, 0x55, 0x66, 0x77, 0x88])
+    # Pass 2: header changed -> change-notify path (0x0127848c bl 0x011f5fd8) is reached; stop there
+    uc.mem_write(MIRROR_BASE, b"\x22" * 7)
+    uc.mem_write(m_shape, b"\x04")
+    uc.mem_write(m_rec + 2 * 0x400, b"\x00")
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01278410, 0x0127848C, count=5000)
+    assert uc.reg_read(UC_ARM_REG_PC) == 0x0127848C
+    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
+    assert bytes(uc.mem_read(m_rec + 2 * 0x400, 1)) == b"\x02"
+    chk2 = (-0x22 * 7) & 0xFF
+    assert bytes(uc.mem_read(0x019C7E6C, 8)) == b"\x22" * 7 + bytes([chk2])  # last-seen header updated
+    # Pass 3: idempotent all-stock pass (header matches) leaves everything intact
+    uc.mem_write(m_shape, b"\x02")
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01278410, RET, count=5000)
+    assert uc.reg_read(UC_ARM_REG_PC) == RET
+    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
+    assert bytes(uc.mem_read(m_rec + 3 * 0x400, 1)) == b"\x02"
+    # Pass 4: second choke point 0x0127B62C (shadow records -> flash cache, before flash write):
+    #   its hook entry must sanitize again and resume at 0x0127B630 (function body after prologue).
+    uc.mem_write(m_shape, b"\x04")
+    uc.mem_write(m_rec, b"\x05")
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x0127B62C, 0x0127B630, count=2000)
+    assert uc.reg_read(UC_ARM_REG_PC) == 0x0127B630
+    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
+    assert bytes(uc.mem_read(m_rec, 1)) == b"\x02"
+    uc.reg_write(UC_ARM_REG_SP, SP)
+    print("  [PASS] Test 17c: aspect persistence guard clamps 0/4/5 -> 2 (16:9) in shadow/templates pre-notify")
 
     # Test 18: On-camera SD /LUTS/*.cube dynamic loader (retry, empty, 5 mixed <=2 LSB, 12-file cap at 10)
     uc.mem_write(scl.FS_TASK_TID_VA, b"\x07")

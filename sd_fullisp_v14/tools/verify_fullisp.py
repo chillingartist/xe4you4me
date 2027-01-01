@@ -80,6 +80,8 @@ class Replay:
         u.mem_map(0x00E8_0000, 0x000A_0000)  # CTRL + SLOT_A + SD_LUT_POOL + SD_SCRATCH
         u.mem_map(0x01A7_0000, 0x0000_1000)  # MODE_FLAG_VA (0x01a70054)
         u.mem_map(0x01AE_E000, 0x0000_1000)  # PLAYBACK_STATE_VA (0x01aeea58)
+        u.mem_map(0x01A4_E000, 0x0000_3000)  # C1..C7 library record blocks (LUT-slot shadow tail)
+        u.mem_map(0x01AF_3000, 0x0000_1000)  # custom-setting manager (cur lib 0x01AF3DA1 = 0 -> C1)
         u.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))  # Still mode
         u.mem_write(r7.CTRL_BASE_VA, bytes(r7.CTRL_SIZE))
         if block:

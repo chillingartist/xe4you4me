@@ -74,6 +74,15 @@ assert ACTIVE_RAW_SLOT_VA + 24 == IN_RAW_DEV_VA
 assert LAST_LV_SLOT_VA + 4 == IN_RAW_DEV_VA
 assert CUSTOM_LUT_COUNT_VA + 20 == IN_RAW_DEV_VA
 
+# Custom-setting library (C1..C7) LUT-shadow sync (see 0x0113D9B4 library copy routine).
+# Library slots 0..6 (= C1..C7) each own a 0x400-byte record block at 0x01A4E368 + slot*0x400
+# (= 0x01A4678C + 0x7BDC, bank-0 field-engine record area).  Stock fields only reach K=0x330,
+# so +0x3E0..+0x3E3 is unused and travels with the whole 0x400-byte NVRAM block I/O unchanged.
+SEL_REC_BASE_VA = 0x01A4_E368       # record block of library slot 0
+SEL_CUR_LIB_VA = 0x01AF_3DA1        # 0x01AF35A8 + 0x7F9: active library (0=C1..6=C7, 7=BASE/live)
+SEL_SHADOW_OFF = 0x3E0              # +0x3E0 still slot, +1 movie slot, +2 raw slot, +3 marker
+SEL_SHADOW_MAGIC = 0xA5
+
 
 def apply_r7_overlay(
     origs: dict[int, bytes],
@@ -248,6 +257,205 @@ def apply_r7_overlay(
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
+
+    # 1e. Custom-setting library (C1..C7) LUT-slot shadow sync.  Stock copies all ~250 per-library
+    #     fields through 0x0113D9B4, called as 0x1021260(src_lib, dst_lib, sub, mode) where library
+    #     slots 0..6 = C1..C7 and 7 = live/BASE.  We mirror the active custom-LUT slots
+    #     (still/movie/raw) in the unused tail of each 0x400-byte record block so that applying a
+    #     library (dst=7) restores its LUT slot and saving into a library (dst<7) stores the
+    #     current one; library-to-library copies carry the shadow along with the stock fields.
+    buf.extend(bytes((-len(buf)) % 8))
+    rec_sync_va = SLOT_A_BASE + len(buf)
+    rec_sync_code = asm(f"""
+        push   {{r0-r12, lr}}
+        mov    r4, r0
+        mov    r5, r1
+        cmp    r4, #8
+        bhs    rs_done
+        cmp    r5, #8
+        bhs    rs_done
+        cmp    r4, r5
+        beq    rs_done
+        {load_imm('r7', SEL_REC_BASE_VA)}
+        {load_imm('r8', ACTIVE_STILL_SLOT_VA)}
+        cmp    r5, #7
+        bne    rs_dst_lib
+        add    r9, r7, r4, lsl #10
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+        cmp    r10, #{SEL_SHADOW_MAGIC}
+        bne    rs_clear
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF}]
+        str    r10, [r8, #0]
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 1}]
+        str    r10, [r8, #4]
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 2}]
+        str    r10, [r8, #8]
+        b      rs_done
+      rs_clear:
+        mov    r10, #0
+        str    r10, [r8, #0]
+        str    r10, [r8, #4]
+        str    r10, [r8, #8]
+        b      rs_done
+      rs_dst_lib:
+        add    r9, r7, r5, lsl #10
+        cmp    r4, #7
+        bne    rs_copy
+        ldr    r10, [r8, #0]
+        strb   r10, [r9, #{SEL_SHADOW_OFF}]
+        ldr    r10, [r8, #4]
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 1}]
+        ldr    r10, [r8, #8]
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 2}]
+        mov    r10, #{SEL_SHADOW_MAGIC}
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+        b      rs_done
+      rs_copy:
+        add    r11, r7, r4, lsl #10
+        ldr    r10, [r11, #{SEL_SHADOW_OFF}]
+        str    r10, [r9, #{SEL_SHADOW_OFF}]
+      rs_done:
+        pop    {{r0-r12, lr}}
+        push   {{r4, r5, r6, r7, r8, sb, sl, fp, lr}}
+        b      {0x0113D9B4 + 4:#x}
+    """, rec_sync_va)
+    buf.extend(rec_sync_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["rec_sync"] = rec_sync_va
+
+    # 1f. SEND_EVENT (0x0114491c) hook body: event 0x31 for Still (0x42d/0x42f) / Movie (0x430/0x433)
+    #     maps custom keys 25..36 to a LUT slot, stores it in CTRL, hands stock value 12 to the
+    #     field engine, and mirrors the active slots into the current custom library's shadow.
+    #     Body lives in SLOT_A so the IMG5 code cave does not grow.
+    buf.extend(bytes((-len(buf)) % 8))
+    set_event_va = SLOT_A_BASE + len(buf)
+    set_event_code = asm(f"""
+        push   {{r4, r5, r6, r7, fp, lr}}
+        cmp    r0, #0x31
+        bne    ev_cont
+        movw   ip, #0x042d
+        cmp    r1, ip
+        movwne ip, #0x042f
+        cmpne  r1, ip
+        beq    ev_still
+        movw   ip, #0x0430
+        cmp    r1, ip
+        movwne ip, #0x0433
+        cmpne  r1, ip
+        bne    ev_cont
+        {load_imm('lr', ACTIVE_MOVIE_SLOT_VA)}
+        b      ev_apply
+      ev_still:
+        {load_imm('lr', ACTIVE_STILL_SLOT_VA)}
+      ev_apply:
+        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
+        mov    r4, #0
+        str    r4, [ip, #20]
+        ldr    ip, [ip]
+        cmp    ip, #10
+        movhi  ip, #10
+        add    ip, ip, #1
+        sub    r4, r2, #25
+        cmp    r4, ip
+        addls  r4, r4, #1
+        movhi  r4, #0
+        str    r4, [lr]
+        movls  r2, #12
+        {load_imm('r4', SEL_CUR_LIB_VA)}
+        ldrb   r4, [r4]
+        cmp    r4, #7
+        bhs    ev_cont
+        {load_imm('r5', SEL_REC_BASE_VA)}
+        add    r5, r5, r4, lsl #10
+        {load_imm('r6', ACTIVE_STILL_SLOT_VA)}
+        ldr    r7, [r6, #0]
+        strb   r7, [r5, #{SEL_SHADOW_OFF}]
+        ldr    r7, [r6, #4]
+        strb   r7, [r5, #{SEL_SHADOW_OFF + 1}]
+        ldr    r7, [r6, #8]
+        strb   r7, [r5, #{SEL_SHADOW_OFF + 2}]
+        mov    r7, #{SEL_SHADOW_MAGIC}
+        strb   r7, [r5, #{SEL_SHADOW_OFF + 3}]
+      ev_cont:
+        b      {sd.SEND_EVENT_VA + 4:#x}
+    """, set_event_va)
+    buf.extend(set_event_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["iset_event"] = set_event_va
+
+    # 1g. Aspect-ratio persistence guard (stock-safe flash image).
+    #     The XPan build adds three non-stock aspect codes (0 = 4:3, 5 = 5:4, 4 = 65:24) to the
+    #     base image-setting block (0x01A4678C + 0x2C8 -> shadow 0x01AF9C00 + 0x2C8 = 0x01AF9EC8)
+    #     and to each of the seven C1..C7 record blocks (shadow 0x01AF9C00 + 0x7BDC + slot*0x400
+    #     + 0x5F; live source 0x01A4678C + 0x7BDC + slot*0x400).  Stock firmware only understands
+    #     aspect values 1/2/3 (3:2 / 16:9 / 1:1); persisting 0/4/5 freezes the next stock boot.
+    #     Every flash-image update stages into the RAM shadow at 0x01AF9C00 and is sealed by
+    #     0x01278410 (header CRC + change notify; called right after each 0x01278A0C field copy),
+    #     and 0x0127B62C copies the shadow records into the flash cache before the actual write.
+    #     Hook BOTH: any aspect byte outside {1,2,3} becomes 2 (16:9), in the shadow base byte,
+    #     the seven shadow records and the 0x015FDD30 default record templates (copied verbatim
+    #     into the shadow by 0x0127B6FC on restore).  Result: powering off on 4:3 / 5:4 / 65:24
+    #     is safe; the next boot (SD or stock) is 16:9.
+    MIRROR_BASE = 0x01AF_9C00
+    MIRROR_SHAPE_VA = MIRROR_BASE + 8 + 0x2C0            # base aspect byte in the 0x7AD4 block
+    MIRROR_REC_SHAPE_VA = MIRROR_BASE + 0x7BDC + 0x5F    # slot 0 record aspect byte
+    TPL_REC_SHAPE_VA = 0x015F_DD30 + 0x5F                # default record templates (copied by 0x0127B6FC)
+    buf.extend(bytes((-len(buf)) % 8))
+    shape_guard_va = SLOT_A_BASE + len(buf)
+    shape_guard_code = asm(f"""
+      sg_guard:
+        push   {{r4, r5, fp, lr}}
+        bl     sg_fix_all
+        b      {0x01278410 + 4:#x}
+      sg_guard_b:
+        push   {{r4, r5, fp, lr}}
+        bl     sg_fix_all
+        b      {0x0127B62C + 4:#x}
+      sg_fix_all:
+        push   {{r4, r5, r6, lr}}
+        {load_imm('r4', MIRROR_SHAPE_VA)}
+        bl     sg_fix
+        {load_imm('r4', MIRROR_REC_SHAPE_VA)}
+        {load_imm('r5', MIRROR_REC_SHAPE_VA + 7 * 0x400)}
+      sg_loop:
+        bl     sg_fix
+        add    r4, r4, #0x400
+        cmp    r4, r5
+        bne    sg_loop
+        {load_imm('r4', TPL_REC_SHAPE_VA)}
+        {load_imm('r5', TPL_REC_SHAPE_VA + 7 * 0x400)}
+      sg_tpl:
+        bl     sg_fix
+        add    r4, r4, #0x400
+        cmp    r4, r5
+        bne    sg_tpl
+        pop    {{r4, r5, r6, pc}}
+      sg_fix:
+        ldrb   ip, [r4]
+        cmp    ip, #1
+        bxeq   lr
+        cmp    ip, #2
+        bxeq   lr
+        cmp    ip, #3
+        bxeq   lr
+        mov    ip, #2
+        strb   ip, [r4]
+        bx     lr
+    """, shape_guard_va)
+    buf.extend(shape_guard_code)
+    shape_guard_b_va = shape_guard_va + 12               # second entry: push/bl/b (3 words)
+    assert bytes(buf[shape_guard_b_va - SLOT_A_BASE : shape_guard_b_va - SLOT_A_BASE + 4]) == asm(
+        "push {r4, r5, fp, lr}", shape_guard_b_va
+    )
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["shape_guard"] = shape_guard_va
+    syms["shape_guard_b"] = shape_guard_b_va
 
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
     sd_code, sd_info = scl.assemble_sd_cube_loader(
@@ -654,42 +862,17 @@ def apply_r7_overlay(
     patched[3] = bytes(img3)
 
     # 5. IMG5 SEND_EVENT_VA (0x0114491c): event 0x31 -> Still (0x42d/0x42f) or Movie (0x430/0x433)
-    set_event_va = stub5("set_event", f"""
-        push   {{r4, r5, r6, r7, fp, lr}}
-        cmp    r0, #0x31
-        bne    ev_cont
-        movw   ip, #0x042d
-        cmp    r1, ip
-        movwne ip, #0x042f
-        cmpne  r1, ip
-        beq    ev_still
-        movw   ip, #0x0430
-        cmp    r1, ip
-        movwne ip, #0x0433
-        cmpne  r1, ip
-        bne    ev_cont
-        {load_imm('lr', ACTIVE_MOVIE_SLOT_VA)}
-        b      ev_apply
-      ev_still:
-        {load_imm('lr', ACTIVE_STILL_SLOT_VA)}
-      ev_apply:
-        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
-        mov    r4, #0
-        str    r4, [ip, #20]
-        ldr    ip, [ip]
-        cmp    ip, #10
-        movhi  ip, #10
-        add    ip, ip, #1
-        sub    r4, r2, #25
-        cmp    r4, ip
-        addls  r4, r4, #1
-        movhi  r4, #0
-        str    r4, [lr]
-        movls  r2, #12
-      ev_cont:
-        b      {sd.SEND_EVENT_VA + 4:#x}
-    """)
+    #    Body lives in SLOT_A (see 1f) to keep the tiny IMG5 code caves free.
     hook5(sd.SEND_EVENT_VA, set_event_va, "hook_send_event", "push {r4, r5, r6, r7, fp, lr}")
+
+    # 5b. Hook the stock custom-setting library copy routine (0x0113D9B4: src_lib=r0, dst_lib=r1)
+    #     so C1..C7 carry their custom LUT slot selection in the record-block shadow.
+    hook5(0x0113D9B4, rec_sync_va, "hook_rec_sync", "push {r4, r5, r6, r7, r8, sb, sl, fp, lr}")
+
+    # 5c. Hook the settings-shadow header checksum (0x01278410) so the flash image never stores
+    #     our non-stock aspect values (0/4/5); see 1g.
+    hook5(0x01278410, shape_guard_va, "hook_shape_guard", "push {r4, r5, fp, lr}")
+    hook5(0x0127B62C, shape_guard_b_va, "hook_shape_guard_b", "push {r4, r5, fp, lr}")
 
     # 6. Shared IMG6 helpers (get_active_slot, call_maybe_load_sd, subst_slot)
     #    Playback/RAW Conversion detection uses explicit IN_RAW_DEV_VA (0x00e8_7fe0),

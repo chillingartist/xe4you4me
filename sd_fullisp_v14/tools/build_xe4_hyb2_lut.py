@@ -67,7 +67,7 @@ def main() -> None:
         print(f"  {k}: {v}")
 
     regions: list[tuple[int, bytes]] = []
-    for slot, base in [(1, B1), (5, B5), (6, B6), (7, B7)]:
+    for slot, base in [(1, B1), (3, r7.B3), (5, B5), (6, B6), (7, B7)]:
         slot_regs = hyb2.diff_regions(origs[slot], patched[slot], base)
         if slot == 1:
             assert len(slot_regs) == 0, f"Expected 0 IMG1 diff regions, got {len(slot_regs)}"
@@ -122,7 +122,7 @@ def main() -> None:
     assert patched[5][0x012A_C220 - B5 : 0x012A_C248 - B5] == origs[5][0x012A_C220 - B5 : 0x012A_C248 - B5]
     assert patched[5][0x013D_9E60 - B5 : 0x013D_9EFB - B5] == previous[5][0x013D_9E60 - B5 : 0x013D_9EFB - B5]
 
-    print("Running all 18 Unicorn ARM32 verification tests for r7...")
+    print("Running all 19 Unicorn ARM32 verification tests for r7...")
     verify_all_unicorn(stub, payload, meta_len, slot_a, origs, patched, syms, meta)
 
     # Patch X-E4 stage-2 loader (256 KiB) with 4 HYB2 hooks + green LED latch + stub + payload
@@ -167,15 +167,17 @@ def main() -> None:
             "r9 fix hardware-verified: All 3 Direct Menu 350x68 colored film-box banner renderers + native multi-line string engine with official X-M5 2-line ZH NN/RA descriptions.",
             "r10 fix: Slot 3 FS_FINDFIRST/FS_FINDNEXT returns full path (A:\\LUTS\\...) in FINDDATA+0x00; pass directly to FS_OPEN without double prefixing and strip directory before basename/TITLE/desc.",
             "r10 fix: Accept exFAT 8.3 mangled .cube extensions (.UB~ for long names, .C~B for short names) alongside .cube and .cub; attr mask 0x1e skips hidden/sys/vol/dir.",
-            "r11 uses a 44-byte table-driven str_rec_lookup loop at 0x03dd8fc0 (no extra code cave needed).",
+            "r11 table-driven str_rec_lookup loop (now in SLOT_A; the old IMG7 0x03dd8fc0 slot hosts the playback FilmMode hook).",
             "r12 fix hardware-verified: Playback RAW Conversion (DESC_RAW_FSIM 0x014f1b9c) row[1] uses 36x36 Direct Menu film-canister GVFF icons (0xff000eda..0xff000ee5) and row[3] uses right-aligned (flag=2, max_w=440) 1-line Film Sim names (0x0109..0x0114).",
             "r13 fix hardware-verified: Explicit IN_RAW_DEV_VA (0x00e8_7fe0, zeroed in 36 B boot ctrl block) fixes RAW处理 Q-save routing across NN/RA/L1..LX/Provia.",
-            "r14 fix: Language-aware str_rec_lookup (64 B @ 0x03dd8fc0) reads u8 [0x01a6_d634] (5=ZH-CN, else EN/fallback) to serve official X-M5 2-line ZH-CN or 3-line ASCII EN descriptions for NN/RA so descriptions never disappear when switching to English or other languages.",
+            "r14 fix: Language-aware str_rec_lookup (64 B in SLOT_A) reads u8 [0x01a6_d634] (5=ZH-CN, else EN/fallback) to serve official X-M5 2-line ZH-CN or 3-line ASCII EN descriptions for NN/RA so descriptions never disappear when switching to English or other languages.",
             "r8 INFO sample-photo hook (0x03ac_5d6c) preserved.",
             "Film Simulation Bracketing (0x0438..0x043a) intentionally untouched per scope.",
             "On-camera Cortex-A7 ARM32 SD scanner reads A:\\LUTS\\*.cube/*.cub/*.ub~/*.c~b at first menu open (max 10 runtime slots in 0x00ec0000..0x00f10000).",
             "Fixed-point Q12 trilinear resampling verified <= 2 LSB max error vs float64 custom_lut.decode (<= 1 LSB on 33^3/65^3/17^3 unit-domain).",
             "r14 multi-language descriptions verified offline in Unicorn only; real-camera language-switch check required.",
+            "Playback FilmMode decode hook: IMG7 0x0417cbbc default branch 0x0417ccdc -> 52 B stub in IMG7 cave 0x03dd8fc0 maps custom EXIF codes to virtual playback indices 16..27 (NN 0xA00->16, RA 0xB00->17, L1..L10 0x901..0x90A->18..27); stock parity 85 cases + custom 24 cases Unicorn-verified. Playback film predicate hook (0x03a903e8 via 12 B IMG7 cave veneer) reports 16..27 as stock slot 14, and the shared GVFF lookup helper (SLOT_A) redirects stock 36x36 film badges 0xff0003a9..0xff0003ba to our matching 36x36 OSD badges 0xff000ef2+k (NN/RA/L1..L10) while a custom index is active, so playback shows the custom badge/name.",
+            "exFAT fix: Slot 3 PrFILE2 count=2 read-only directory readers (0x00e389d0 & 0x00e3af48) use 2-sector contiguous scratch buffer (use_scratch=1) so cross-sector directory entries are never dropped; 0x00e35c90 preserves 3-char ASCII [0-9A-Za-z_-] prefix + '~' + 4 hex hash digits for numbered 01_..10_ .cube files; sd_cube_loader filters leading-dot basenames on full A:\\LUTS\\... paths (._* AppleDouble / .ub~ / .DS_Store).",
         ],
         "xe4_stock_sha256": sdb.sha256_hex(raw_stock),
         "xm5_stock_sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c",
@@ -187,7 +189,7 @@ def main() -> None:
         "preloader_flag_e20008": 0,
         "film_sim_keys": "25..36 (Still/Movie), 18..29 (RAW Conv)",
         "hardware_verified": False,
-        "unicorn_tests_passed": "18/18",
+        "unicorn_tests_passed": "19/19",
         "img1_diff_regions": 0,
         "gvff_relocated_to_slot_a": meta["gvff_relocated"],
         "film_sim_gvff_icons": "48 (12 NN/RA/L1..L9/LX x Main/Direct/Q/OSD, 0xff000ece..0xff000efd) + 6 350x68 banners (0xff000efe..0xff000f03)",

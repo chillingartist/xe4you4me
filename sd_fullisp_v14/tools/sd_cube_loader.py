@@ -34,6 +34,7 @@ SCRATCH_TITLE      = SCRATCH_BASE + 0xD860  #     64 B: captured TITLE "..."    
 SCRATCH_STATE      = SCRATCH_BASE + 0xD8A0  #     64 B: parser state struct                [r4 + 0x000]
 SCRATCH_BHITS      = SCRATCH_BASE + 0xD900  #     64 B: B hits (u16 ob_shift, u16 wb)      [r4 + 0x060]
 SCRATCH_GHITS      = SCRATCH_BASE + 0xD940  #     64 B: G hits (u16 og_shift, u16 wg)      [r4 + 0x0A0]
+SCRATCH_DESC       = SCRATCH_BASE + 0xD980  #     64 B: captured DESCRIPTION "..."          [r4 + 0x0E0]
 
 MAX_CANDS   = 32
 CAND_STRIDE = 40
@@ -69,6 +70,7 @@ def _emit_asm(
     sd_lit_va: int,
     sd_lit_offs: dict[str, int],
     sd_kw_tbl_va: int,
+    utf8_helper_va: int,
 ) -> str:
     def _ladd(reg: str, name: str) -> str:
         off = sd_lit_offs[name]
@@ -158,16 +160,26 @@ def _emit_asm(
         ldrb    r2, [r8, #0x30]
         tst     r2, #0x1E
         bne     ml_find_loop
-        ldrb    r2, [r8]
+        mov     r0, r8
+        mov     r1, r8
+    ml_bn_l:
+        ldrb    r2, [r1], #1
+        cmp     r2, #0x5c                 @ '\\'
+        cmpne   r2, #'/'
+        moveq   r0, r1
+        cmp     r2, #0
+        bne     ml_bn_l
+        ldrb    r2, [r0]
         cmp     r2, #0
         cmpne   r2, #'.'
         beq     ml_find_loop
-        mov     r0, r8
+        str     r0, [sp, #4]
         bl      strlen_u32
         sub     r1, r0, #5
         cmp     r1, #33
         bhi     ml_find_loop
-        add     r9, r8, r0
+        ldr     r2, [sp, #4]
+        add     r9, r2, r0
         {_ladd('r7', 'ext_list')}
     ml_ext_l:
         ldrb    r6, [r7], #1
@@ -183,7 +195,7 @@ def _emit_asm(
         bne     ml_ext_l
         mov     r6, #0
     ml_ext_ok:
-        mov     r0, r8
+        ldr     r0, [sp, #4]
         mov     r1, r5
         bl      insert_candidate
         mov     r5, r0
@@ -199,10 +211,6 @@ def _emit_asm(
         bhs     ml_finalize
         mov     r3, #{CAND_STRIDE}
         mla     r9, r7, r3, r8
-        ldrb    r2, [r9, #1]
-        cmp     r2, #':'
-        moveq   r0, r9
-        beq     ml_open
         {_li('r0', SCRATCH_PATH)}
         mov     r4, r0
         {_ladd('r1', 'dir_prefix')}
@@ -293,6 +301,7 @@ def _emit_asm(
         str     r1, [r3, #16]
         str     r1, [r3, #20]
         strb    r0, [r4, #-0x40]          @ SCRATCH_TITLE[0] = 0
+        strb    r0, [r4, #0xE0]           @ SCRATCH_DESC[0] = 0
 
     pc_line_loop:
         bl      read_line
@@ -312,9 +321,9 @@ def _emit_asm(
         cmp     r1, #9
         bls     pc_data_line
 
-        @ 7-entry keyword table dispatch (kw_tbl @ {sd_kw_tbl_va:#x}, 6 B/entry)
+        @ 9-entry keyword table dispatch (kw_tbl @ {sd_kw_tbl_va:#x}, 6 B/entry)
         add     r6, r11, #{sd_kw_tbl_va - sd_lit_va:#x}
-        mov     r7, #7
+        mov     r7, #9
     pc_kw_scan:
         ldrh    r1, [r6]
         add     r1, r11, r1
@@ -330,7 +339,7 @@ def _emit_asm(
 
     pc_kw_hit:
         ldrb    r8, [r6, #2]              @ hid
-        cmp     r8, #5
+        cmp     r8, #7
         bhs     pc_fail
         ldrb    r9, [r6, #3]              @ forbid_mask
         ldrb    r3, [r6, #4]              @ set_bit
@@ -339,8 +348,8 @@ def _emit_asm(
         bne     pc_fail
         orr     r2, r2, r3
         str     r2, [r4, #0x1C]
-        cmp     r8, #4
-        beq     pc_kw_title
+        tst     r8, #4
+        bne     pc_kw_title
         cmp     r8, #0
         beq     pc_kw_size
         cmp     r8, #3
@@ -363,10 +372,12 @@ def _emit_asm(
         addeq   r0, r0, #1
         movne   r6, #0
         sub     r7, r4, #0x40             @ SCRATCH_TITLE
+        cmp     r8, #6
+        addeq   r7, r4, #0xE0             @ SCRATCH_DESC
         mov     r8, #0
     pc_tc:
         ldrb    r3, [r0], #1
-        cmp     r8, #28
+        cmp     r8, #60
         cmplo   r3, #0
         beq     pc_te
         cmp     r3, r6
@@ -525,23 +536,13 @@ def _emit_asm(
         subs    r8, r8, #1
         bne     pc_out_loop
 
-        ldr     r5, [sp, #12]             @ full path or bare filename
-        mov     r0, r5
-    pc_bn:
-        ldrb    r1, [r0], #1
-        cmp     r1, #0x5c                 @ '\\'
-        moveq   r5, r0
-        cmp     r1, #0
-        bne     pc_bn
-        mov     r0, r5
-        bl      has_tilde
+        ldr     r5, [sp, #12]             @ bare basename from SCRATCH_CANDS
+        sub     r1, r4, #0x40             @ SCRATCH_TITLE
+        ldrb    r0, [r1]
         cmp     r0, #0
-        subne   r1, r4, #0x40             @ SCRATCH_TITLE
-        ldrbne  r0, [r1]
-        cmp     r0, #0
-        moveq   r1, r5
-        moveq   r2, #1                    @ strip extension for filename
-        movne   r2, #0                    @ keep dots in TITLE
+        moveq   r1, r5                    @ no TITLE -> filename stem
+        moveq   r2, #1                    @ strip extension
+        movne   r2, #0                    @ TITLE keeps dots
         {_li('r7', str_base_va)}
         add     r3, r6, #2
         add     r0, r7, r3, lsl #6
@@ -549,8 +550,17 @@ def _emit_asm(
 
         add     r3, r6, #{r7.MAX_TOTAL_CUSTOM + 2}
         add     r0, r7, r3, lsl #6
-        mov     r1, r5
+        add     r1, r4, #0xE0             @ SCRATCH_DESC
+        ldrb    r3, [r1]
+        cmp     r3, #0
+        bne     pc_desc_kw
+        mov     r1, r5                    @ no DESCRIPTION -> SD /LUTS/<name>
         bl      write_u16_desc
+        b       pc_desc_done
+    pc_desc_kw:
+        mov     r2, #0                    @ keep dots, max 28 UTF-16 units
+        bl      write_u16_stem
+    pc_desc_done:
 
         mov     r0, #1
         b       pc_epilogue
@@ -984,15 +994,6 @@ def _emit_asm(
         pop     {{r4, r5}}
         bx      lr
 
-    has_tilde:
-    ht_l:
-        ldrb    r1, [r0], #1
-        cmp     r1, #0
-        cmpne   r1, #'~'
-        bne     ht_l
-        mov     r0, r1
-        bx      lr
-
     insert_candidate:
         push    {{r4-r9, lr}}
         mov     r4, r0
@@ -1075,7 +1076,7 @@ def _emit_asm(
         mov     r0, r4
         mov     r1, r5
         mov     r2, r6
-        bl      copy_u8_to_u16
+        {_call(utf8_helper_va)}           @ UTF-8 (ASCII fast path) -> UTF-16LE
         pop     {{r4-r6, pc}}
 
     write_u16_desc:
@@ -1091,16 +1092,83 @@ def _emit_asm(
     """
 
 
+def assemble_utf8_helper(va: int) -> bytes:
+    """Position-independent UTF-8 -> UTF-16LE decoder with 28-unit cap and NUL tail.
+
+    r0=dst_u16, r1=src_utf8, r2=max_units -> r0=units written.
+    Supports ASCII, 2-byte and 3-byte BMP sequences (Chinese titles); bytes >= 0xF0
+    or malformed leads become '?' (deploy tool rejects non-BMP titles anyway).
+    Clobbers r0-r3, ip; preserves r4-r6/r7/r8/r9/r10/r11.
+    """
+    code = r7.asm("""
+    utf8_to_utf16:
+        push    {r4, lr}
+        mov     r3, #0
+    u_loop:
+        cmp     r3, r2
+        bhs     u_done
+        ldrb    r4, [r1], #1
+        cmp     r4, #0
+        beq     u_done
+        cmp     r4, #0x80
+        blo     u_emit
+        and     lr, r4, #0xE0
+        cmp     lr, #0xC0
+        bne     u_try3
+        and     r4, r4, #0x1F
+        mov     r4, r4, lsl #6
+        ldrb    lr, [r1], #1
+        and     lr, lr, #0x3F
+        orr     r4, r4, lr
+        b       u_emit
+    u_try3:
+        and     lr, r4, #0xF0
+        cmp     lr, #0xE0
+        bne     u_repl
+        and     r4, r4, #0x0F
+        mov     r4, r4, lsl #12
+        ldrb    lr, [r1], #1
+        and     lr, lr, #0x3F
+        orr     r4, r4, lr, lsl #6
+        ldrb    lr, [r1], #1
+        and     lr, lr, #0x3F
+        orr     r4, r4, lr
+        b       u_emit
+    u_repl:
+        mov     r4, #0x3F
+    u_emit:
+        strh    r4, [r0], #2
+        add     r3, r3, #1
+        b       u_loop
+    u_done:
+        mov     r4, #0
+        strh    r4, [r0]
+        mov     r0, r3
+        pop     {r4, pc}
+    """, va)
+    assert len(code) <= 160, len(code)
+    return code
+
+
 def assemble_sd_cube_loader(
     menu_meta_va: int,
     sd_lit_va: int,
     sd_lit_offs: dict[str, int],
     sd_kw_tbl_va: int,
+    utf8_helper_va: int,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble code strictly inside [SD_LOADER_CAVE_VA, SD_LOADER_CAVE_END)."""
     base = r7.SD_LOADER_CAVE_VA
     str_base_va = r7.SLOT_A_BASE + r7.SLOT_A_STR_OFF
-    code = r7.asm(_emit_asm(menu_meta_va, str_base_va, sd_lit_va, sd_lit_offs, sd_kw_tbl_va), base)
+    code = r7.asm(
+        _emit_asm(menu_meta_va, str_base_va, sd_lit_va, sd_lit_offs, sd_kw_tbl_va, utf8_helper_va),
+        base,
+    )
     limit = r7.SD_LOADER_CAVE_END - r7.SD_LOADER_CAVE_VA
     assert len(code) <= limit, f"sd_cube_loader too large: {len(code)} B > {limit} B"
-    return code, {"sd_maybe_load": base, "sd_lit_pool": sd_lit_va, "sd_loader_bytes": len(code)}
+    return code, {
+        "sd_maybe_load": base,
+        "sd_lit_pool": sd_lit_va,
+        "sd_loader_bytes": len(code),
+        "utf8_helper_va": utf8_helper_va,
+    }

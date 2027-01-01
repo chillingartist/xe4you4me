@@ -74,6 +74,15 @@ assert ACTIVE_RAW_SLOT_VA + 24 == IN_RAW_DEV_VA
 assert LAST_LV_SLOT_VA + 4 == IN_RAW_DEV_VA
 assert CUSTOM_LUT_COUNT_VA + 20 == IN_RAW_DEV_VA
 
+# Custom-setting library (C1..C7) LUT-shadow sync (see 0x0113D9B4 library copy routine).
+# Library slots 0..6 (= C1..C7) each own a 0x400-byte record block at 0x01A4E368 + slot*0x400
+# (= 0x01A4678C + 0x7BDC, bank-0 field-engine record area).  Stock fields only reach K=0x330,
+# so +0x3E0..+0x3E3 is unused and travels with the whole 0x400-byte NVRAM block I/O unchanged.
+SEL_REC_BASE_VA = 0x01A4_E368       # record block of library slot 0
+SEL_CUR_LIB_VA = 0x01AF_3DA1        # 0x01AF35A8 + 0x7F9: active library (0=C1..6=C7, 7=BASE/live)
+SEL_SHADOW_OFF = 0x3E0              # +0x3E0 still slot, +1 movie slot, +2 raw slot, +3 marker
+SEL_SHADOW_MAGIC = 0xA5
+
 
 def apply_r7_overlay(
     origs: dict[int, bytes],
@@ -97,23 +106,6 @@ def apply_r7_overlay(
         "trans_42d_va": meta["trans_42d_va"],
         "trans_67d_va": meta["trans_67d_va"],
     }
-
-    # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
-    sd_code, sd_info = scl.assemble_sd_cube_loader(
-        meta["menu_meta_va"], meta["sd_lit_va"], meta["sd_lit_offs"], meta["sd_kw_tbl_va"]
-    )
-    assert not any(
-        i.mnemonic.startswith("v")
-        for k in range(0, len(sd_code), 4)
-        for i in cs.disasm(sd_code[k : k + 4], r7.SD_LOADER_CAVE_VA + k)
-    ), "NEON/VFP forbidden in sd_cube_loader"
-    img7 = bytearray(patched[7])
-    sd_off = r7.SD_LOADER_CAVE_VA - B7
-    assert origs[7][sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave not zero"
-    assert img7[sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave already modified"
-    img7[sd_off : sd_off + len(sd_code)] = sd_code
-    patched[7] = bytes(img7)
-    syms["sd_maybe_load"] = sd_info["sd_maybe_load"]
 
     # 1. Append immutable X-M5 donor ISP data to SLOT_A (must stay <= 0x00ec_0000)
     donor_base = SLOT_A_BASE + len(buf)
@@ -164,9 +156,324 @@ def apply_r7_overlay(
     nn_raw = data("NN_pair8", nn_pair)
     ra_data = data("RA_six_axes", ra_descriptors)
 
+    # 1b. Append the small UTF-8 -> UTF-16LE title decoder into SLOT_A (executable DRAM gap).
+    buf.extend(bytes((-len(buf)) % 8))
+    utf8_va = SLOT_A_BASE + len(buf)
+    helper_code = scl.assemble_utf8_helper(utf8_va)
+    buf.extend(helper_code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
+
+    # 1c. EXIF FilmMode (0x1401) getter hook stub in SLOT_A tail.
+    #     IMG6 0x02167ebc maps ctx[0x5c4] (film index) through jump table 0x2167f00; every extended
+    #     key 25..36 clamps to index 11 -> 0x500 (PRO Neg. Std / NS).  We hook that return site
+    #     (0x02167ff8 `mov r0, #0x500`) via a 12-byte IMG6 veneer (SLOT_A is outside direct ARM B
+    #     range of IMG6) and report the active custom slot instead:
+    #         slot 1  NN       -> 0xA00 (Nostalgic Neg., official)
+    #         slot 2  RA       -> 0xB00 (Reala Ace, official)
+    #         slot 3..12 L1..L10 -> 0x901..0x90A (X-T3 cfw / X-Pro3 EROS convention for LUT rows)
+    #     Slot 0 (stock) returns 0x500 unchanged.  Reads the same CTRL fields as get_active_slot:
+    #     raw conv uses [+8] when [+32] != 0, movie (ctx[0x5b0]==0x2d) uses [+4], else still [+0],
+    #     clamped by count+2.
+    buf.extend(bytes((-len(buf)) % 8))
+    exif_film_va = SLOT_A_BASE + len(buf)
+    exif_film_code = asm(f"""
+        ldrb   r1, [r0, #0x5b0]
+        movw   r2, #{r7.CTRL_BASE_VA & 0xFFFF}
+        movt   r2, #{r7.CTRL_BASE_VA >> 16}
+        ldr    r3, [r2, #32]
+        cmp    r3, #0
+        ldrne  r3, [r2, #8]
+        bne    clamp
+        cmp    r1, #0x2d
+        ldreq  r3, [r2, #4]
+        ldrne  r3, [r2, #0]
+      clamp:
+        ldr    r1, [r2, #12]
+        cmp    r1, #10
+        movhi  r1, #10
+        add    r1, r1, #2
+        cmp    r3, r1
+        movhi  r3, #0
+        cmp    r3, #0
+        beq    stock_500
+        cmp    r3, #1
+        moveq  r0, #0xa00
+        beq    done
+        cmp    r3, #2
+        movweq r0, #0xb00
+        beq    done
+        sub    r0, r3, #3
+        movw   r1, #0x901
+        add    r0, r1, r0
+        pop    {{r4, r5, fp, pc}}
+      stock_500:
+        mov    r0, #0x500
+      done:
+        pop    {{r4, r5, fp, pc}}
+    """, exif_film_va)
+    buf.extend(exif_film_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+
+    # 1d. Playback film-simulation predicate hook function (SLOT_A; IMG7 0x03a903e8 replaced by a
+    #     12-byte veneer at 0x03dd8ff4, the last 12 B of the IMG7 cave).  Stock compares the
+    #     playback photo film index ([[0x018d3a34]+0x437]) against one stock slot argument.
+    #     With our decode hook the stored index is 16..27 for custom rows; report them as stock
+    #     slot 14 (Classic Neg.) so the playback UI builds its 36x36 film-badge item, whose GVFF
+    #     id is then redirected to our custom badge by the GVFF lookup helper (r7_layout.py).
+    buf.extend(bytes((-len(buf)) % 8))
+    pb_pred_va = SLOT_A_BASE + len(buf)
+    pb_pred_code = asm(f"""
+        push    {{r4, r5, fp, lr}}
+        add     fp, sp, #0xc
+        mov     r4, r0
+        movw    r12, #{0x03A8D434 & 0xFFFF}
+        movt    r12, #{0x03A8D434 >> 16}
+        blx     r12
+        cmp     r0, #1
+        beq     pb_pred_zero
+        movw    r3, #0x3a34
+        movt    r3, #0x18d
+        ldr     r2, [r3]
+        movw    r3, #0x437
+        ldrsb   r0, [r2, r3]
+        sub     r1, r0, #{r7.PB_CUSTOM_INDEX_BASE}
+        cmp     r1, #{r7.MAX_TOTAL_CUSTOM - 1}
+        bhi     pb_pred_cmp
+        mov     r0, #14
+      pb_pred_cmp:
+        cmp     r0, r4
+        movne   r0, #0
+        moveq   r0, #1
+        pop     {{r4, r5, fp, pc}}
+      pb_pred_zero:
+        mov     r0, #0
+        pop     {{r4, r5, fp, pc}}
+    """, pb_pred_va)
+    buf.extend(pb_pred_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+
+    # 1e. Custom-setting library (C1..C7) LUT-slot shadow sync.  Stock copies all ~250 per-library
+    #     fields through 0x0113D9B4, called as 0x1021260(src_lib, dst_lib, sub, mode) where library
+    #     slots 0..6 = C1..C7 and 7 = live/BASE.  We mirror the active custom-LUT slots
+    #     (still/movie/raw) in the unused tail of each 0x400-byte record block so that applying a
+    #     library (dst=7) restores its LUT slot and saving into a library (dst<7) stores the
+    #     current one; library-to-library copies carry the shadow along with the stock fields.
+    buf.extend(bytes((-len(buf)) % 8))
+    rec_sync_va = SLOT_A_BASE + len(buf)
+    rec_sync_code = asm(f"""
+        push   {{r0-r12, lr}}
+        mov    r4, r0
+        mov    r5, r1
+        cmp    r4, #8
+        bhs    rs_done
+        cmp    r5, #8
+        bhs    rs_done
+        cmp    r4, r5
+        beq    rs_done
+        {load_imm('r7', SEL_REC_BASE_VA)}
+        {load_imm('r8', ACTIVE_STILL_SLOT_VA)}
+        cmp    r5, #7
+        bne    rs_dst_lib
+        add    r9, r7, r4, lsl #10
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+        cmp    r10, #{SEL_SHADOW_MAGIC}
+        bne    rs_clear
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF}]
+        str    r10, [r8, #0]
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 1}]
+        str    r10, [r8, #4]
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 2}]
+        str    r10, [r8, #8]
+        b      rs_done
+      rs_clear:
+        mov    r10, #0
+        str    r10, [r8, #0]
+        str    r10, [r8, #4]
+        str    r10, [r8, #8]
+        b      rs_done
+      rs_dst_lib:
+        add    r9, r7, r5, lsl #10
+        cmp    r4, #7
+        bne    rs_copy
+        ldr    r10, [r8, #0]
+        strb   r10, [r9, #{SEL_SHADOW_OFF}]
+        ldr    r10, [r8, #4]
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 1}]
+        ldr    r10, [r8, #8]
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 2}]
+        mov    r10, #{SEL_SHADOW_MAGIC}
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+        b      rs_done
+      rs_copy:
+        add    r11, r7, r4, lsl #10
+        ldr    r10, [r11, #{SEL_SHADOW_OFF}]
+        str    r10, [r9, #{SEL_SHADOW_OFF}]
+      rs_done:
+        pop    {{r0-r12, lr}}
+        push   {{r4, r5, r6, r7, r8, sb, sl, fp, lr}}
+        b      {0x0113D9B4 + 4:#x}
+    """, rec_sync_va)
+    buf.extend(rec_sync_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["rec_sync"] = rec_sync_va
+
+    # 1f. SEND_EVENT (0x0114491c) hook body: event 0x31 for Still (0x42d/0x42f) / Movie (0x430/0x433)
+    #     maps custom keys 25..36 to a LUT slot, stores it in CTRL, hands stock value 12 to the
+    #     field engine, and mirrors the active slots into the current custom library's shadow.
+    #     Body lives in SLOT_A so the IMG5 code cave does not grow.
+    buf.extend(bytes((-len(buf)) % 8))
+    set_event_va = SLOT_A_BASE + len(buf)
+    set_event_code = asm(f"""
+        push   {{r4, r5, r6, r7, fp, lr}}
+        cmp    r0, #0x31
+        bne    ev_cont
+        movw   ip, #0x042d
+        cmp    r1, ip
+        movwne ip, #0x042f
+        cmpne  r1, ip
+        beq    ev_still
+        movw   ip, #0x0430
+        cmp    r1, ip
+        movwne ip, #0x0433
+        cmpne  r1, ip
+        bne    ev_cont
+        {load_imm('lr', ACTIVE_MOVIE_SLOT_VA)}
+        b      ev_apply
+      ev_still:
+        {load_imm('lr', ACTIVE_STILL_SLOT_VA)}
+      ev_apply:
+        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
+        mov    r4, #0
+        str    r4, [ip, #20]
+        ldr    ip, [ip]
+        cmp    ip, #10
+        movhi  ip, #10
+        add    ip, ip, #1
+        sub    r4, r2, #25
+        cmp    r4, ip
+        addls  r4, r4, #1
+        movhi  r4, #0
+        str    r4, [lr]
+        movls  r2, #12
+        {load_imm('r4', SEL_CUR_LIB_VA)}
+        ldrb   r4, [r4]
+        cmp    r4, #7
+        bhs    ev_cont
+        {load_imm('r5', SEL_REC_BASE_VA)}
+        add    r5, r5, r4, lsl #10
+        {load_imm('r6', ACTIVE_STILL_SLOT_VA)}
+        ldr    r7, [r6, #0]
+        strb   r7, [r5, #{SEL_SHADOW_OFF}]
+        ldr    r7, [r6, #4]
+        strb   r7, [r5, #{SEL_SHADOW_OFF + 1}]
+        ldr    r7, [r6, #8]
+        strb   r7, [r5, #{SEL_SHADOW_OFF + 2}]
+        mov    r7, #{SEL_SHADOW_MAGIC}
+        strb   r7, [r5, #{SEL_SHADOW_OFF + 3}]
+      ev_cont:
+        b      {sd.SEND_EVENT_VA + 4:#x}
+    """, set_event_va)
+    buf.extend(set_event_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["iset_event"] = set_event_va
+
+    # 1g. Aspect-ratio persistence guard (stock-safe flash image).
+    #     The XPan build adds three non-stock aspect codes (0 = 4:3, 5 = 5:4, 4 = 65:24) to the
+    #     base image-setting block (0x01A4678C + 0x2C8 -> shadow 0x01AF9C00 + 0x2C8 = 0x01AF9EC8)
+    #     and to each of the seven C1..C7 record blocks (shadow 0x01AF9C00 + 0x7BDC + slot*0x400
+    #     + 0x5F; live source 0x01A4678C + 0x7BDC + slot*0x400).  Stock firmware only understands
+    #     aspect values 1/2/3 (3:2 / 16:9 / 1:1); persisting 0/4/5 freezes the next stock boot.
+    #     Every flash-image update stages into the RAM shadow at 0x01AF9C00 and is sealed by
+    #     0x01278410 (header CRC + change notify; called right after each 0x01278A0C field copy),
+    #     and 0x0127B62C copies the shadow records into the flash cache before the actual write.
+    #     Hook BOTH: any aspect byte outside {1,2,3} becomes 2 (16:9), in the shadow base byte,
+    #     the seven shadow records and the 0x015FDD30 default record templates (copied verbatim
+    #     into the shadow by 0x0127B6FC on restore).  Result: powering off on 4:3 / 5:4 / 65:24
+    #     is safe; the next boot (SD or stock) is 16:9.
+    MIRROR_BASE = 0x01AF_9C00
+    MIRROR_SHAPE_VA = MIRROR_BASE + 8 + 0x2C0            # base aspect byte in the 0x7AD4 block
+    MIRROR_REC_SHAPE_VA = MIRROR_BASE + 0x7BDC + 0x5F    # slot 0 record aspect byte
+    TPL_REC_SHAPE_VA = 0x015F_DD30 + 0x5F                # default record templates (copied by 0x0127B6FC)
+    buf.extend(bytes((-len(buf)) % 8))
+    shape_guard_va = SLOT_A_BASE + len(buf)
+    shape_guard_code = asm(f"""
+      sg_guard:
+        push   {{r4, r5, fp, lr}}
+        bl     sg_fix_all
+        b      {0x01278410 + 4:#x}
+      sg_guard_b:
+        push   {{r4, r5, fp, lr}}
+        bl     sg_fix_all
+        b      {0x0127B62C + 4:#x}
+      sg_fix_all:
+        push   {{r4, r5, r6, lr}}
+        {load_imm('r4', MIRROR_SHAPE_VA)}
+        bl     sg_fix
+        {load_imm('r4', MIRROR_REC_SHAPE_VA)}
+        {load_imm('r5', MIRROR_REC_SHAPE_VA + 7 * 0x400)}
+      sg_loop:
+        bl     sg_fix
+        add    r4, r4, #0x400
+        cmp    r4, r5
+        bne    sg_loop
+        {load_imm('r4', TPL_REC_SHAPE_VA)}
+        {load_imm('r5', TPL_REC_SHAPE_VA + 7 * 0x400)}
+      sg_tpl:
+        bl     sg_fix
+        add    r4, r4, #0x400
+        cmp    r4, r5
+        bne    sg_tpl
+        pop    {{r4, r5, r6, pc}}
+      sg_fix:
+        ldrb   ip, [r4]
+        cmp    ip, #1
+        bxeq   lr
+        cmp    ip, #2
+        bxeq   lr
+        cmp    ip, #3
+        bxeq   lr
+        mov    ip, #2
+        strb   ip, [r4]
+        bx     lr
+    """, shape_guard_va)
+    buf.extend(shape_guard_code)
+    shape_guard_b_va = shape_guard_va + 12               # second entry: push/bl/b (3 words)
+    assert bytes(buf[shape_guard_b_va - SLOT_A_BASE : shape_guard_b_va - SLOT_A_BASE + 4]) == asm(
+        "push {r4, r5, fp, lr}", shape_guard_b_va
+    )
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["shape_guard"] = shape_guard_va
+    syms["shape_guard_b"] = shape_guard_b_va
+
+    # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
+    sd_code, sd_info = scl.assemble_sd_cube_loader(
+        meta["menu_meta_va"], meta["sd_lit_va"], meta["sd_lit_offs"], meta["sd_kw_tbl_va"], utf8_va
+    )
+    assert not any(
+        i.mnemonic.startswith("v")
+        for k in range(0, len(sd_code), 4)
+        for i in cs.disasm(sd_code[k : k + 4], r7.SD_LOADER_CAVE_VA + k)
+    ), "NEON/VFP forbidden in sd_cube_loader"
+    img7 = bytearray(patched[7])
+    sd_off = r7.SD_LOADER_CAVE_VA - B7
+    assert origs[7][sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave not zero"
+    assert img7[sd_off : sd_off + len(sd_code)] == bytes(len(sd_code)), "IMG7 SD cave already modified"
+    img7[sd_off : sd_off + len(sd_code)] = sd_code
+    patched[7] = bytes(img7)
+    syms["sd_maybe_load"] = sd_info["sd_maybe_load"]
+    syms["utf8_to_utf16"] = utf8_va
 
     # 2. Verified executable .text caves (4,204 B total):
     #    - IMG6 [0x01d8_5600, 0x01d8_6000) 2,560 B zero (NEVER touch < 0x01d8_5600; M1B XPan hooks live there!)
@@ -369,6 +676,56 @@ def apply_r7_overlay(
         for s_va, cond in sites:
             hook7(s_va, c_va, f"hook_{cname}_{s_va:x}", f"{cond} {exit_va:#x}")
 
+    # (iv) Playback FilmMode decoder (IMG7 0x0417cbbc): maps EXIF FilmMode -> film index byte at
+    #      [r0, #0x3a3]; stock returns 0xff for every unknown code, so our custom EXIF codes
+    #      (0xA00 / 0xB00 / 0x901..0x90A) would show no film icon in playback.  Hook the default
+    #      branch (0x0417ccdc `mvn r3, #0`) and store our virtual playback indices 16..27:
+    #         NN (0xA00) -> 16              RA (0xB00) -> 17
+    #         L1..L10 (0x901..0x90A) -> 18..27
+    #      The playback film predicate (0x03a903e8) treats 16..27 as stock slot 14, and the GVFF
+    #      lookup helper redirects the stock 36x36 film badge to our matching 36x36 OSD badge
+    #      (0xff000ef2..0xff000efd: NN/RA/L1..L10), so playback shows our custom name badge.
+    #      Stock codes / unknown codes keep stock behaviour.  r1 = FilmMode is still intact at the
+    #      default branch; r2 = Saturation is scratch here (caller-saved).
+    #      Stub lives at 0x03dd8fc0 (64 B cave freed by moving str_rec_lookup to SLOT_A);
+    #      the last 12 B (0x03dd8ff4) host the predicate hook veneer.
+    pb_film_va = r7.PB_FILM_CAVE_VA
+    pb_film_code = asm(f"""
+        sub   r2, r1, #0x900
+        cmp   r2, #10
+        addls r3, r2, #{r7.PB_CUSTOM_INDEX_BASE + 1:#x}
+        bls   pb_store
+        cmp   r2, #0x100
+        moveq r3, #{r7.PB_CUSTOM_INDEX_BASE:#x}
+        beq   pb_store
+        cmp   r2, #0x200
+        moveq r3, #{r7.PB_CUSTOM_INDEX_BASE + 1:#x}
+        beq   pb_store
+        mvn   r3, #0
+      pb_store:
+        strb  r3, [r0, #0x3a3]
+        b     0x0417cc48
+    """, pb_film_va)
+    assert len(pb_film_code) == 52, len(pb_film_code)
+    pb_off = pb_film_va - B7
+    assert origs[7][pb_off : pb_off + len(pb_film_code)] == bytes(len(pb_film_code)), "IMG7 playback cave not zero"
+    assert img7_p[pb_off : pb_off + len(pb_film_code)] == bytes(len(pb_film_code)), "IMG7 playback cave already used"
+    img7_p[pb_off : pb_off + len(pb_film_code)] = pb_film_code
+    syms["pb_film_hook"] = pb_film_va
+    hook7(r7.PB_FILM_SITE_VA, pb_film_va, "hook_playback_filmmode", "mvn r3, #0")
+    pb_pred_veneer = asm(f"""
+        movw ip, #{pb_pred_va & 0xFFFF}
+        movt ip, #{pb_pred_va >> 16}
+        bx   ip
+    """, r7.PB_PRED_CAVE_VA)
+    assert len(pb_pred_veneer) == 12, len(pb_pred_veneer)
+    pv_off = r7.PB_PRED_CAVE_VA - B7
+    assert origs[7][pv_off : pv_off + 12] == bytes(12), "IMG7 predicate veneer cave not zero"
+    assert img7_p[pv_off : pv_off + 12] == bytes(12), "IMG7 predicate veneer cave already used"
+    img7_p[pv_off : pv_off + 12] = pb_pred_veneer
+    syms["pb_pred_hook"] = pb_pred_va
+    hook7(r7.PB_PRED_SITE_VA, r7.PB_PRED_CAVE_VA, "hook_playback_filmpred", "push {r4, r5, fp, lr}")
+
     patched[7] = bytes(img7_p)
 
     def hook5(addr: int, dest: int, name: str, before: str | None = None, link: bool = False) -> None:
@@ -399,8 +756,23 @@ def apply_r7_overlay(
     img5[sd.HWLUT_GET_COUNT_VA - B5 : sd.HWLUT_GET_COUNT_VA - B5 + 0x20] = get_count_code
     syms["hwlut_get_count"] = sd.HWLUT_GET_COUNT_VA
 
-    # 4. IMG5 hwlut_get_ptr (0x011bf554, 0x44 B) -> b hwlut_get_ptr_stub in IMG5 cave
+    # 4. IMG5 hwlut_get_ptr (0x011bf554, 0x44 B): inline fast path (IDs 0..3) + 44 B SD tail in IMG5 cave
+    ptr_store_va = sd.HWLUT_GET_PTR_VA + 0x2C
+    ptr_ret0_va = sd.HWLUT_GET_PTR_VA + 0x3C
     hwlut_get_ptr_va = stub5("hwlut_get_ptr_stub", f"""
+        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
+        ldr    ip, [ip]
+        cmp    ip, #10
+        movhi  ip, #10
+        add    ip, ip, #4
+        cmp    r1, ip
+        bhs    {ptr_ret0_va:#x}
+        sub    r1, r1, #4
+        mov    r3, #{SD_LUT_POOL_VA:#x}
+        b      {ptr_store_va:#x}
+    """)
+    syms["hwlut_get_ptr_stub"] = hwlut_get_ptr_va
+    ptr_patch = asm(f"""
         cmp    r0, #0
         beq    ret0
         cmp    r1, #2
@@ -411,16 +783,7 @@ def apply_r7_overlay(
         sublo  r1, r1, #2
         movwlo r3, #{SLOT_A_BASE & 0xFFFF}
         movtlo r3, #{SLOT_A_BASE >> 16}
-        blo    store
-        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
-        ldr    ip, [ip]
-        cmp    ip, #10
-        movhi  ip, #10
-        add    ip, ip, #4
-        cmp    r1, ip
-        bhs    ret0
-        sub    r1, r1, #4
-        mov    r3, #{SD_LUT_POOL_VA:#x}
+        bhs    {hwlut_get_ptr_va:#x}
       store:
         add    r3, r3, r1, lsl #15
         str    r3, [r0]
@@ -429,48 +792,87 @@ def apply_r7_overlay(
       ret0:
         mov    r0, #0
         bx     lr
-    """)
-    syms["hwlut_get_ptr_stub"] = hwlut_get_ptr_va
-    ptr_patch = pad_nop(asm(f"b {hwlut_get_ptr_va:#x}", sd.HWLUT_GET_PTR_VA), 0x44)
+    """, sd.HWLUT_GET_PTR_VA)
+    assert len(ptr_patch) == 0x44, len(ptr_patch)
     img5[sd.HWLUT_GET_PTR_VA - B5 : sd.HWLUT_GET_PTR_VA - B5 + 0x44] = ptr_patch
 
-    # 5. IMG5 SEND_EVENT_VA (0x0114491c): event 0x31 -> Still (0x42d/0x42f) or Movie (0x430/0x433)
-    set_event_va = stub5("set_event", f"""
-        push   {{r4, r5, r6, r7, fp, lr}}
-        cmp    r0, #0x31
-        bne    ev_cont
-        movw   ip, #0x042d
-        cmp    r1, ip
-        movwne ip, #0x042f
-        cmpne  r1, ip
-        beq    ev_still
-        movw   ip, #0x0430
-        cmp    r1, ip
-        movwne ip, #0x0433
-        cmpne  r1, ip
-        bne    ev_cont
-        {load_imm('lr', ACTIVE_MOVIE_SLOT_VA)}
-        b      ev_apply
-      ev_still:
-        {load_imm('lr', ACTIVE_STILL_SLOT_VA)}
-      ev_apply:
-        {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
-        mov    r4, #0
-        str    r4, [ip, #20]
-        ldr    ip, [ip]
-        cmp    ip, #10
-        movhi  ip, #10
-        add    ip, ip, #1
-        sub    r4, r2, #25
-        cmp    r4, ip
-        addls  r4, r4, #1
-        movhi  r4, #0
-        str    r4, [lr]
-        movls  r2, #12
-      ev_cont:
-        b      {sd.SEND_EVENT_VA + 4:#x}
+    # 4b. Slot 3 PrFILE2 exFAT pure-RAM fixes (applied at boot by hyb2_verify_patch):
+    #     - Force 2-sector contiguous scratch buffer (use_scratch=1) on both read-only count=2 exFAT
+    #       directory readers (0x00e389d0 & 0x00e3af48) so entries straddling 512B cache-block
+    #       boundaries are never truncated/dropped.
+    #     - Preserve 3-char ASCII [0-9A-Za-z_-] prefix + '~' + 4 hex hash digits (e.g. 01_~7D62.ub~)
+    #       in 0x00e35c90 for >8-char stems so numbered 01_..10_ LUTs keep strict sort order on exFAT.
+    exfat_short_prefix_va = stub5("exfat_short_prefix_stub", f"""
+        mov     r3, #2
+        mov     ip, #6
+      esp_l:
+        ldrh    r0, [r7, ip]
+        cmp     r0, #'_'
+        cmpne   r0, #'-'
+        beq     esp_n
+        sub     r1, r0, #'0'
+        cmp     r1, #9
+        orrhi   r1, r0, #0x20
+        subhi   r1, r1, #'a'
+        cmphi   r1, #25
+        movhi   r3, #0
+      esp_n:
+        subs    ip, ip, #2
+        bne     esp_l
+        mov     r0, #0x7e
+        add     r1, sb, r3
+        strb    r0, [r1, #1]
+        add     r0, r1, #2
+        sub     r1, fp, #0x2e
+        add     r1, r1, r3
+        rsb     r2, r3, #6
+        bl      {r7.SLOT3_MEMCPY_VA:#x}
+        b       {r7.SLOT3_EXFAT_SHORT_RESUME_VA:#x}
     """)
+    syms["exfat_short_prefix_stub"] = exfat_short_prefix_va
+
+    img3 = bytearray(patched[3])
+    s3_scan_off = r7.SLOT3_EXFAT_SCAN_SCRATCH_VA - r7.B3
+    assert bytes(img3[s3_scan_off : s3_scan_off + 4]) == asm(
+        "ldr r3, [fp, #-0x8c]", r7.SLOT3_EXFAT_SCAN_SCRATCH_VA
+    )
+    img3[s3_scan_off : s3_scan_off + 4] = asm("mov r3, #1", r7.SLOT3_EXFAT_SCAN_SCRATCH_VA)
+    syms["slot3_exfat_scan_scratch"] = r7.SLOT3_EXFAT_SCAN_SCRATCH_VA
+
+    s3_attr_off = r7.SLOT3_EXFAT_ATTR_SCRATCH_VA - r7.B3
+    assert bytes(img3[s3_attr_off : s3_attr_off + 4]) == asm(
+        "mov r3, #0", r7.SLOT3_EXFAT_ATTR_SCRATCH_VA
+    )
+    img3[s3_attr_off : s3_attr_off + 4] = asm("mov r3, #1", r7.SLOT3_EXFAT_ATTR_SCRATCH_VA)
+    syms["slot3_exfat_attr_scratch"] = r7.SLOT3_EXFAT_ATTR_SCRATCH_VA
+
+    s3_hash_off = r7.SLOT3_EXFAT_SHORT_HASH_VA - r7.B3
+    assert bytes(img3[s3_hash_off : s3_hash_off + 24]) == asm(f"""
+        mov     r2, #6
+        sub     r1, fp, #0x2e
+        add     r0, sb, #2
+        bl      {r7.SLOT3_MEMCPY_VA:#x}
+        mov     r3, #0x7e
+        strb    r3, [sb, #1]
+    """, r7.SLOT3_EXFAT_SHORT_HASH_VA)
+    img3[s3_hash_off : s3_hash_off + 4] = asm(
+        f"b {exfat_short_prefix_va:#x}", r7.SLOT3_EXFAT_SHORT_HASH_VA
+    )
+    syms["slot3_exfat_short_hash"] = r7.SLOT3_EXFAT_SHORT_HASH_VA
+    patched[3] = bytes(img3)
+
+    # 5. IMG5 SEND_EVENT_VA (0x0114491c): event 0x31 -> Still (0x42d/0x42f) or Movie (0x430/0x433)
+    #    Body lives in SLOT_A (see 1f) to keep the tiny IMG5 code caves free.
     hook5(sd.SEND_EVENT_VA, set_event_va, "hook_send_event", "push {r4, r5, r6, r7, fp, lr}")
+
+    # 5b. Hook the stock custom-setting library copy routine (0x0113D9B4: src_lib=r0, dst_lib=r1)
+    #     so C1..C7 carry their custom LUT slot selection in the record-block shadow.
+    hook5(0x0113D9B4, rec_sync_va, "hook_rec_sync", "push {r4, r5, r6, r7, r8, sb, sl, fp, lr}")
+
+    # 5c. Hook the settings-shadow header checksum (0x01278410) so the flash image never stores
+    #     our non-stock aspect values (0/4/5); see 1g.
+    hook5(0x01278410, shape_guard_va, "hook_shape_guard", "push {r4, r5, fp, lr}")
+    hook5(0x0127B62C, shape_guard_b_va, "hook_shape_guard_b", "push {r4, r5, fp, lr}")
 
     # 6. Shared IMG6 helpers (get_active_slot, call_maybe_load_sd, subst_slot)
     #    Playback/RAW Conversion detection uses explicit IN_RAW_DEV_VA (0x00e8_7fe0),
@@ -1372,6 +1774,17 @@ def apply_r7_overlay(
     """)
     for i, site_va in enumerate(r7.RAW_DEV_ENTER_SITES):
         hook6(site_va, raw_dev_enter, f"hook_raw_dev_enter_{i}", "mov r0, #0x9e", True)
+
+    # 13. EXIF FilmMode (0x1401) getter hook: 0x02167ff8 `mov r0, #0x500` -> 12-byte IMG6 veneer
+    #     (last 12 bytes of IMG6_b cave) -> SLOT_A stub.  Must run after all other stub6_b allocations.
+    exif_veneer = stub6_b("exif_film_veneer", f"""
+        movw ip, #{exif_film_va & 0xFFFF}
+        movt ip, #{exif_film_va >> 16}
+        bx   ip
+    """)
+    syms["exif_film_hook"] = exif_film_va
+    syms["exif_film_veneer"] = exif_veneer
+    hook6(0x02167FF8, exif_veneer, "hook_exif_filmmode", "mov r0, #0x500")
 
     # Safety assertions: preserve IMG5 stock 0x012ac220..0x012ac248 & M1B XPan 0x013d9e60..0x013d9efb
     assert img5[0x012A_C220 - B5 : 0x012A_C248 - B5] == orig_img5[0x012A_C220 - B5 : 0x012A_C248 - B5]

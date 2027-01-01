@@ -8,12 +8,38 @@ Usage:
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 FIRMWARE_DIR = ROOT / "firmware"
+
+
+def _ensure_deps() -> None:
+    """Re-exec inside .venv when the active interpreter misses numpy/keystone/unicorn/capstone."""
+    try:
+        import capstone, keystone, numpy, unicorn  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    venv_dir = (ROOT / ".venv").resolve()
+    venv_py = venv_dir / "bin" / "python"
+    in_venv = Path(sys.prefix).resolve() == venv_dir
+    if venv_py.is_file() and not in_venv and not os.environ.get("_XE4_VENV_REEXEC"):
+        os.environ["_XE4_VENV_REEXEC"] = "1"
+        os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+    lines = [
+        "[ERROR] missing Python dependencies for the build/tests.",
+        "  Run with the project venv instead:",
+        f"    {venv_py} -B build.py {' '.join(sys.argv[1:])}".rstrip(),
+        "  Or install requirements: pip3 install -r requirements.txt",
+    ]
+    raise SystemExit("\n".join(lines))
+
+
+_ensure_deps()
 UNPACKED_XM5 = ROOT / "unpacked_xm5"
 OUT_DIR = ROOT / "output" / "XE4_HYB2_XPAN_FULLISP_XM5_v201_r14"
 
@@ -102,10 +128,11 @@ def main() -> None:
         print(f"  ffinit.bin: {ffinit} ({ffinit.stat().st_size} B, sha256={sha256_file(ffinit)})")
         print(f"  ffboot.bin: {ffboot} ({ffboot.stat().st_size} B, sha256={sha256_file(ffboot)})")
         print("\nSD Card Setup / SD 卡安装:")
-        print("  1. Copy ffinit.bin and ffboot.bin to the root of your FAT32/exFAT SD card.")
-        print("  2. (Optional) Place up to 10 .cube 3D LUT files in /LUTS/ on the SD card.")
-        print("  3. Hold [Front Command Dial (press) + Top Fn] while powering on the X-E4.")
-        print("  4. Remove the SD card (or power on normally) to boot 100% stock internal NOR firmware.")
+        print("  1. python -B deploy_sd.py --rebuild     # fit 10 LUTs to 16^3 (from luts_sources.json)")
+        print("  2. python -B deploy_sd.py --check       # validate firmware + LUTS")
+        print("  3. python -B deploy_sd.py --sd /Volumes/XE4 --eject   # clean deploy to SD")
+        print("  4. Hold [Front Command Dial (press) + Top Fn] while powering on the X-E4.")
+        print("  5. Remove the SD card (or power on normally) to boot 100% stock internal NOR firmware.")
 
 
 if __name__ == "__main__":
